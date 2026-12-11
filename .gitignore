@@ -1,0 +1,27 @@
+# Python & Virtual Environments
+**/__pycache__/
+*.py[cod]
+*$py.class
+facefusion/.venv/
+facefusion/runtime/
+
+# Bundled Binaries & Heavy AI Models (downloaded/bundled locally)
+facefusion/.assets/
+facefusion/bin/
+facefusion/.jobs/
+DeepFake_Call_Video_Setup.exe
+
+# User local state & media files
+facefusion/quick_faces.json
+*.onnx
+*.dfm
+*.gguf
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.webm
+*.wav
+*.mp3
+*.log
+*.tmp
