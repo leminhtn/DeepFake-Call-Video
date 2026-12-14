@@ -56,8 +56,8 @@ bootstrap_offline_environment()
 import cv2
 import numpy as np
 import onnxruntime as ort
-from PySide6.QtCore import QProcess, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QDragEnterEvent, QDropEvent, QFont, QIcon, QImage, QPixmap
+from PySide6.QtCore import QPoint, QProcess, QRect, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont, QIcon, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
 	QApplication,
 	QCheckBox,
@@ -73,6 +73,7 @@ from PySide6.QtWidgets import (
 	QPlainTextEdit,
 	QProgressBar,
 	QPushButton,
+	QScrollArea,
 	QSlider,
 	QStackedWidget,
 	QVBoxLayout,
@@ -95,7 +96,7 @@ QFrame#Sidebar {
 	border-right: 1px solid #1E293B;
 }
 QLabel#AppTitle {
-	font-size: 16px;
+	font-size: 14px;
 	font-weight: 700;
 	color: #FFFFFF;
 }
@@ -149,7 +150,8 @@ QPushButton.PrimaryBtn {
 	color: #FFFFFF;
 	border: none;
 	border-radius: 8px;
-	padding: 10px 20px;
+	padding: 8px 16px;
+	min-height: 20px;
 	font-weight: 700;
 }
 QPushButton.PrimaryBtn:hover {
@@ -164,7 +166,8 @@ QPushButton.DangerBtn {
 	color: #FFFFFF;
 	border: none;
 	border-radius: 8px;
-	padding: 10px 18px;
+	padding: 8px 14px;
+	min-height: 20px;
 	font-weight: 600;
 }
 QPushButton.DangerBtn:hover {
@@ -179,7 +182,8 @@ QPushButton.SecondaryBtn {
 	color: #E2E8F0;
 	border: 1px solid #2C3D59;
 	border-radius: 8px;
-	padding: 8px 14px;
+	padding: 6px 12px;
+	min-height: 20px;
 	font-weight: 600;
 }
 QPushButton.SecondaryBtn:hover {
@@ -192,7 +196,44 @@ QLineEdit, QComboBox {
 	color: #F8FAFC;
 	border: 1px solid #26354D;
 	border-radius: 8px;
-	padding: 7px 12px;
+	padding: 6px 10px;
+	min-height: 20px;
+}
+QScrollArea {
+	background-color: transparent;
+	border: none;
+}
+QScrollBar:vertical {
+	background: #0A0D14;
+	width: 8px;
+	margin: 0px;
+}
+QScrollBar::handle:vertical {
+	background: #26354D;
+	min-height: 28px;
+	border-radius: 4px;
+}
+QScrollBar::handle:vertical:hover {
+	background: #00D4FF;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+	height: 0px;
+}
+QScrollBar:horizontal {
+	background: #0A0D14;
+	height: 8px;
+	margin: 0px;
+}
+QScrollBar::handle:horizontal {
+	background: #26354D;
+	min-width: 28px;
+	border-radius: 4px;
+}
+QScrollBar::handle:horizontal:hover {
+	background: #00D4FF;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+	width: 0px;
 }
 QLineEdit:focus, QComboBox:focus {
 	border-color: #00D4FF;
@@ -361,6 +402,108 @@ def load_media_thumbnail(path: str, max_w: int, max_h: int) -> Optional[QPixmap]
 		if ok and frame is not None:
 			return cv_frame_to_pixmap(frame, max_w, max_h)
 	return None
+
+
+class RegionSelectCanvas(QLabel):
+	regions_changed = Signal(list)
+
+	def __init__(self, pixmap: QPixmap, initial_boxes: List[Tuple[float, float, float, float]]) -> None:
+		super().__init__()
+		self.setPixmap(pixmap)
+		self.setFixedSize(pixmap.size())
+		self.setCursor(Qt.CursorShape.CrossCursor)
+		self._dragging = False
+		self._start_pt = QPoint()
+		self._end_pt = QPoint()
+		self._boxes: List[Tuple[float, float, float, float]] = list(initial_boxes)
+
+	def _box_to_rect(self, box: Tuple[float, float, float, float]) -> QRect:
+		w, h = max(1, self.width()), max(1, self.height())
+		return QRect(
+			int(round(box[0] * w)),
+			int(round(box[1] * h)),
+			int(round(box[2] * w)),
+			int(round(box[3] * h)),
+		)
+
+	def _rect_to_box(self, rect: QRect) -> Tuple[float, float, float, float]:
+		r = rect.normalized()
+		w, h = max(1, self.width()), max(1, self.height())
+		x = max(0.0, min(r.left() / w, 0.98))
+		y = max(0.0, min(r.top() / h, 0.98))
+		bw = max(0.02, min(r.width() / w, 1.0 - x))
+		bh = max(0.02, min(r.height() / h, 1.0 - y))
+		return (round(x, 4), round(y, 4), round(bw, 4), round(bh, 4))
+
+	def add_norm_box(self, box: Tuple[float, float, float, float]) -> None:
+		self._boxes.append(box)
+		self.regions_changed.emit(list(self._boxes))
+		self.update()
+
+	def remove_last_box(self) -> None:
+		if self._boxes:
+			self._boxes.pop()
+			self.regions_changed.emit(list(self._boxes))
+			self.update()
+
+	def clear_boxes(self) -> None:
+		self._boxes.clear()
+		self.regions_changed.emit([])
+		self.update()
+
+	def get_norm_boxes(self) -> List[Tuple[float, float, float, float]]:
+		return list(self._boxes)
+
+	def mousePressEvent(self, event) -> None:
+		if event.button() == Qt.MouseButton.LeftButton:
+			self._dragging = True
+			self._start_pt = event.position().toPoint()
+			self._end_pt = self._start_pt
+			self.update()
+		elif event.button() == Qt.MouseButton.RightButton:
+			pt = event.position().toPoint()
+			for idx in range(len(self._boxes) - 1, -1, -1):
+				if self._box_to_rect(self._boxes[idx]).contains(pt):
+					self._boxes.pop(idx)
+					self.regions_changed.emit(list(self._boxes))
+					self.update()
+					break
+
+	def mouseMoveEvent(self, event) -> None:
+		if self._dragging:
+			pt = event.position().toPoint()
+			pt.setX(max(0, min(pt.x(), self.width() - 1)))
+			pt.setY(max(0, min(pt.y(), self.height() - 1)))
+			self._end_pt = pt
+			self.update()
+
+	def mouseReleaseEvent(self, event) -> None:
+		if event.button() == Qt.MouseButton.LeftButton and self._dragging:
+			self._dragging = False
+			rect = QRect(self._start_pt, self._end_pt).normalized()
+			if rect.width() >= 8 and rect.height() >= 8:
+				self._boxes.append(self._rect_to_box(rect))
+				self.regions_changed.emit(list(self._boxes))
+			self.update()
+
+	def paintEvent(self, event) -> None:
+		super().paintEvent(event)
+		painter = QPainter(self)
+		pen = QPen(QColor(0, 212, 255), 2, Qt.PenStyle.DashLine)
+		painter.setPen(pen)
+		painter.setFont(QFont('Segoe UI', 9, QFont.Weight.Bold))
+		for idx, box in enumerate(self._boxes, start=1):
+			r = self._box_to_rect(box)
+			painter.fillRect(r, QColor(0, 212, 255, 55))
+			painter.drawRect(r)
+			painter.drawText(r.left() + 5, r.top() + 15, f'#{idx}')
+		if self._dragging:
+			cur_r = QRect(self._start_pt, self._end_pt).normalized()
+			if cur_r.width() > 4 and cur_r.height() > 4:
+				painter.fillRect(cur_r, QColor(163, 230, 53, 55))
+				painter.setPen(QPen(QColor(163, 230, 53), 2, Qt.PenStyle.DashLine))
+				painter.drawRect(cur_r)
+		painter.end()
 
 
 class DropMediaLabel(QLabel):
@@ -644,8 +787,8 @@ class FaceFusionDesktopApp(QMainWindow):
 		icon_path = BASE_DIR / 'app_icon.ico'
 		if icon_path.is_file():
 			self.setWindowIcon(QIcon(str(icon_path)))
-		self.resize(1140, 740)
-		self.setMinimumSize(980, 640)
+		self.setMinimumSize(780, 520)
+		self._fit_window_to_screen()
 
 		self.default_provider, self.hardware_label = detect_hardware_capabilities()
 		self.source_path: str = ''
@@ -659,16 +802,26 @@ class FaceFusionDesktopApp(QMainWindow):
 
 		self.process: Optional[QProcess] = None
 		self.audio_process: Optional[QProcess] = None
+		self.subtitle_process: Optional[QProcess] = None
 		self.voice_preview_process: Optional[QProcess] = None
 		self._voice_preview_wav: str = ''
 		self._voice_preview_timer = QTimer(self)
 		self._voice_preview_timer.setSingleShot(True)
 		self._voice_preview_timer.timeout.connect(self._stop_voice_preview)
 		self._pending_audio_temp: str = ''
+		self._pending_sub_temp: str = ''
 		self._pending_script_temp: str = ''
 		self._custom_ai_script: str = ''
-		self._current_job_mode: str = 'full'
+		self._cover_regions: List[Tuple[float, float, float, float]] = [(0.04, 0.78, 0.92, 0.18)]
+		self._step_queue: List[str] = []
+		self._current_stage_video: str = ''
 		self._current_face_output: str = ''
+		self._multi_face_mappings: List[dict] = []
+		self._multi_face_queue: List[dict] = []
+		self._multi_face_total: int = 0
+		self._multi_face_prev_temp: str = ''
+		self._multi_face_cur_out: str = ''
+		self._multi_face_thumb_dir: str = ''
 		self.transcribe_process: Optional[QProcess] = None
 		self.preview_worker: Optional[PreviewFrameWorker] = None
 		self.webcam_worker: Optional[WebcamWorker] = None
@@ -676,6 +829,31 @@ class FaceFusionDesktopApp(QMainWindow):
 		self._build_ui()
 		self.setStyleSheet(FLUENT_DARK_QSS)
 		self._refresh_quick_faces_bar()
+
+	def _fit_window_to_screen(self) -> None:
+		screen = QApplication.primaryScreen()
+		if screen is None:
+			self.resize(1140, 740)
+			return
+		avail = screen.availableGeometry()
+		target_w = min(1220, max(780, int(avail.width() * 0.94)))
+		target_h = min(840, max(540, int(avail.height() * 0.92)))
+		self.resize(target_w, target_h)
+		x = avail.x() + max(0, (avail.width() - target_w) // 2)
+		y = avail.y() + max(0, (avail.height() - target_h) // 2)
+		self.move(x, y)
+
+	@staticmethod
+	def _wrap_in_scroll(widget: QWidget) -> QScrollArea:
+		widget.setObjectName('RootWidget')
+		scroll = QScrollArea()
+		scroll.setWidgetResizable(True)
+		scroll.setFrameShape(QFrame.Shape.NoFrame)
+		scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+		scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+		scroll.setStyleSheet('QScrollArea, QScrollArea > QWidget, QScrollArea > QWidget > QWidget { background-color: #0A0D14; border: none; }')
+		scroll.setWidget(widget)
+		return scroll
 
 	def _build_ui(self) -> None:
 		root = QWidget(objectName='RootWidget')
@@ -686,20 +864,20 @@ class FaceFusionDesktopApp(QMainWindow):
 
 		# Sidebar
 		sidebar = QFrame(objectName='Sidebar')
-		sidebar.setFixedWidth(230)
+		sidebar.setFixedWidth(212)
 		sb_layout = QVBoxLayout(sidebar)
-		sb_layout.setContentsMargins(16, 22, 16, 16)
+		sb_layout.setContentsMargins(14, 18, 14, 14)
 		sb_layout.setSpacing(8)
 
 		brand_row = QHBoxLayout()
-		brand_row.setSpacing(10)
+		brand_row.setSpacing(8)
 		icon_lbl = QLabel()
 		png_icon = BASE_DIR / 'app_icon.png'
 		if png_icon.is_file():
 			icon_lbl.setPixmap(
 				QPixmap(str(png_icon)).scaled(
-					38,
-					38,
+					34,
+					34,
 					Qt.AspectRatioMode.KeepAspectRatio,
 					Qt.TransformationMode.SmoothTransformation,
 				)
@@ -707,13 +885,14 @@ class FaceFusionDesktopApp(QMainWindow):
 		brand_text = QVBoxLayout()
 		brand_text.setSpacing(2)
 		title = QLabel('DeepFake Call Video', objectName='AppTitle')
+		title.setWordWrap(True)
 		subtitle = QLabel('XEON EDITION • OFFLINE', objectName='AppSubtitle')
 		brand_text.addWidget(title)
 		brand_text.addWidget(subtitle)
 		brand_row.addWidget(icon_lbl)
 		brand_row.addLayout(brand_text, 1)
 		sb_layout.addLayout(brand_row)
-		sb_layout.addSpacing(18)
+		sb_layout.addSpacing(14)
 
 		self.nav_media_btn = self._create_nav_button('  Ảnh && Video', checked=True)
 		self.nav_webcam_btn = self._create_nav_button('  Webcam Trực Tiếp')
@@ -731,13 +910,13 @@ class FaceFusionDesktopApp(QMainWindow):
 
 		main_layout.addWidget(sidebar)
 
-		# Content stack
+		# Content stack (wrapped in QScrollArea for full responsiveness on small laptop screens)
 		self.stack = QStackedWidget()
 		self.page_media = self._build_media_page()
 		self.page_webcam = self._build_webcam_page()
 
-		self.stack.addWidget(self.page_media)
-		self.stack.addWidget(self.page_webcam)
+		self.stack.addWidget(self._wrap_in_scroll(self.page_media))
+		self.stack.addWidget(self._wrap_in_scroll(self.page_webcam))
 		main_layout.addWidget(self.stack, 1)
 
 		self.nav_media_btn.clicked.connect(lambda: self._switch_tab(0))
@@ -796,10 +975,21 @@ class FaceFusionDesktopApp(QMainWindow):
 		btn_pick_src.setFixedHeight(34)
 		btn_pick_src.clicked.connect(self._pick_source_image)
 
+		self.btn_multi_face = QPushButton('Ghép nhiều mặt')
+		self.btn_multi_face.setProperty('class', 'SecondaryBtn')
+		self.btn_multi_face.setFixedHeight(34)
+		self.btn_multi_face.setToolTip('Quét nhiều nhân vật trên ảnh/video đích và gán ảnh khuôn mặt riêng cho từng người')
+		self.btn_multi_face.clicked.connect(self._open_multi_face_dialog)
+
+		src_btn_row = QHBoxLayout()
+		src_btn_row.setSpacing(8)
+		src_btn_row.addWidget(btn_pick_src, 1)
+		src_btn_row.addWidget(self.btn_multi_face)
+
 		src_lay.addWidget(src_title)
 		src_lay.addWidget(self.src_preview, 1)
 		src_lay.addWidget(self.src_path_label)
-		src_lay.addWidget(btn_pick_src)
+		src_lay.addLayout(src_btn_row)
 
 		# Target card
 		tgt_card = QFrame()
@@ -1036,21 +1226,56 @@ class FaceFusionDesktopApp(QMainWindow):
 		self.ai_voice_row.setVisible(False)
 		opt_lay.addWidget(self.ai_voice_row)
 
+		row_sub = QHBoxLayout()
+		self.chk_add_subtitle = QCheckBox('Phụ đề khớp tiếng')
+		self.chk_add_subtitle.setChecked(False)
+		self.chk_add_subtitle.toggled.connect(self._sync_sub_step_checkbox)
+		self.combo_sub_style = QComboBox()
+		self.combo_sub_style.addItem('Trắng viền đen', 'white_outline')
+		self.combo_sub_style.addItem('Vàng viền đen', 'yellow_outline')
+		self.combo_sub_style.addItem('Nền tối mờ', 'dark_box')
+		self.combo_sub_pos = QComboBox()
+		self.combo_sub_pos.addItem('Dưới', 'bottom')
+		self.combo_sub_pos.addItem('Giữa', 'middle')
+		self.combo_sub_pos.addItem('Trên', 'top')
+		self.combo_cover_mode = QComboBox()
+		self.combo_cover_mode.addItem('Không che', 'none')
+		self.combo_cover_mode.addItem('Làm mờ (Blur)', 'blur')
+		self.combo_cover_mode.addItem('Xóa chữ (Delogo)', 'delogo')
+		self.combo_cover_mode.addItem('Thanh nền tối', 'dark_bar')
+		self.combo_cover_mode.currentIndexChanged.connect(self._sync_sub_step_checkbox)
+		self.btn_pick_cover_region = QPushButton('Chọn vùng che')
+		self.btn_pick_cover_region.setProperty('class', 'SecondaryBtn')
+		self.btn_pick_cover_region.clicked.connect(self._open_cover_region_picker)
+
+		self.btn_auto_detect_cover = QPushButton('Quét tất cả chữ/logo')
+		self.btn_auto_detect_cover.setProperty('class', 'SecondaryBtn')
+		self.btn_auto_detect_cover.clicked.connect(self._auto_detect_cover_regions)
+
+		row_sub.addWidget(self.chk_add_subtitle)
+		row_sub.addWidget(self.combo_sub_style)
+		row_sub.addWidget(self.combo_sub_pos)
+		row_sub.addSpacing(8)
+		row_sub.addWidget(QLabel('Che chữ/logo:'))
+		row_sub.addWidget(self.combo_cover_mode)
+		row_sub.addWidget(self.btn_pick_cover_region)
+		row_sub.addWidget(self.btn_auto_detect_cover)
+		opt_lay.addLayout(row_sub)
+
 		layout.addWidget(opt_card)
 
 		# Action & Progress
 		act_row = QHBoxLayout()
 		self.btn_start_media = QPushButton('Bắt đầu xử lý')
 		self.btn_start_media.setProperty('class', 'PrimaryBtn')
-		self.btn_start_media.clicked.connect(lambda: self._start_media_job('full'))
+		self.btn_start_media.clicked.connect(self._start_media_job)
 
-		self.btn_face_only = QPushButton('Chỉ ghép mặt')
-		self.btn_face_only.setProperty('class', 'SecondaryBtn')
-		self.btn_face_only.clicked.connect(lambda: self._start_media_job('face_only'))
-
-		self.btn_voice_only = QPushButton('Chỉ đổi giọng')
-		self.btn_voice_only.setProperty('class', 'SecondaryBtn')
-		self.btn_voice_only.clicked.connect(self._start_voice_only_job)
+		self.chk_step_face = QCheckBox('1. Ghép mặt')
+		self.chk_step_face.setChecked(True)
+		self.chk_step_voice = QCheckBox('2. Đổi giọng')
+		self.chk_step_voice.setChecked(False)
+		self.chk_step_sub = QCheckBox('3. Phụ đề / Che chữ')
+		self.chk_step_sub.setChecked(False)
 
 		self.btn_stop_media = QPushButton('Dừng')
 		self.btn_stop_media.setProperty('class', 'DangerBtn')
@@ -1072,8 +1297,11 @@ class FaceFusionDesktopApp(QMainWindow):
 		self.btn_open_folder.clicked.connect(self._open_output_folder)
 
 		act_row.addWidget(self.btn_start_media)
-		act_row.addWidget(self.btn_face_only)
-		act_row.addWidget(self.btn_voice_only)
+		act_row.addSpacing(6)
+		act_row.addWidget(self.chk_step_face)
+		act_row.addWidget(self.chk_step_voice)
+		act_row.addWidget(self.chk_step_sub)
+		act_row.addSpacing(6)
 		act_row.addWidget(self.btn_stop_media)
 		act_row.addWidget(self.btn_preview_frame)
 		act_row.addStretch()
@@ -1416,6 +1644,7 @@ class FaceFusionDesktopApp(QMainWindow):
 			self.output_path = str(default_out)
 			self.txt_output.setText(self.output_path)
 			self._reset_ai_script()
+			self._clear_multi_face_mappings()
 
 	def _pick_target_media(self) -> None:
 		path, _ = QFileDialog.getOpenFileName(
@@ -1556,52 +1785,197 @@ class FaceFusionDesktopApp(QMainWindow):
 
 	def _set_media_buttons_running(self, running: bool) -> None:
 		self.btn_start_media.setEnabled(not running)
-		self.btn_face_only.setEnabled(not running)
-		self.btn_voice_only.setEnabled(not running)
+		self.chk_step_face.setEnabled(not running)
+		self.chk_step_voice.setEnabled(not running)
+		self.chk_step_sub.setEnabled(not running)
 		self.btn_stop_media.setEnabled(running)
 		if running:
 			self.btn_open_result.setEnabled(False)
 			self.btn_open_folder.setEnabled(False)
 
-	def _start_voice_only_job(self) -> None:
-		if not self.target_path or not os.path.isfile(self.target_path) or not self._is_video_file(self.target_path):
-			QMessageBox.warning(self, 'Thiếu Video đích', 'Vui lòng chọn Video đích ở mục 2 trước khi chạy đổi giọng.')
-			return
-		out_path = self.txt_output.text().strip()
-		if not out_path:
-			QMessageBox.warning(self, 'Thiếu thông tin', 'Vui lòng nhập đường dẫn lưu kết quả.')
-			return
-		voice_mode = self.combo_voice_mode.currentData()
-		if voice_mode == 'original':
-			QMessageBox.information(self, 'Chưa chọn giọng mới', 'Vui lòng chọn một giọng nói khác (Nữ - Hoài My, Nam - Nam Minh, Mute hoặc file âm thanh).')
-			return
-		if voice_mode == 'replace_audio':
-			audio_path = self.txt_audio_replace.text().strip()
-			if not audio_path or not os.path.isfile(audio_path):
-				QMessageBox.warning(self, 'Thiếu file âm thanh', 'Vui lòng chọn file âm thanh thay thế (.mp3, .wav, .m4a...) hợp lệ.')
-				return
-		if voice_mode == 'vieneu_clone':
-			ref_path = self.txt_clone_ref.text().strip()
-			if not ref_path or not os.path.isfile(ref_path):
-				QMessageBox.warning(self, 'Thiếu file giọng mẫu', 'Vui lòng chọn file âm thanh hoặc video mẫu (3-5 giây) để nhái giọng.')
-				return
+	def _sync_sub_step_checkbox(self) -> None:
+		if hasattr(self, 'chk_step_sub'):
+			self.chk_step_sub.setChecked(self._needs_subtitle_step())
 
-		self.output_path = out_path
-		self._current_job_mode = 'voice_only'
-		face_path, _, _ = self._get_stage_paths(out_path, voice_mode)
-		source_video = face_path if (self.chk_reuse_face.isChecked() and os.path.isfile(face_path)) else self.target_path
-		self.log_box.clear()
-		if source_video == face_path:
-			self.log_box.appendPlainText(f'Đang dùng lại video đã ghép mặt: {face_path}')
+	def _needs_subtitle_step(self) -> bool:
+		return self.chk_add_subtitle.isChecked() or self.combo_cover_mode.currentData() != 'none'
+
+	def _auto_detect_cover_regions(self) -> None:
+		if not self.target_path or not os.path.isfile(self.target_path):
+			QMessageBox.warning(self, 'Chưa có Ảnh / Video đích', 'Vui lòng chọn Ảnh hoặc Video đích ở mục 2 trước khi quét.')
+			return
+
+		self.btn_auto_detect_cover.setEnabled(False)
+		self.btn_auto_detect_cover.setText('Đang quét...')
+		fd, json_out = tempfile.mkstemp(prefix='df_det_', suffix='.json')
+		os.close(fd)
+
+		proc = QProcess(self)
+		proc.setWorkingDirectory(str(BASE_DIR))
+
+		def _done(code: int, _st) -> None:
+			self.btn_auto_detect_cover.setEnabled(True)
+			self.btn_auto_detect_cover.setText('Quét tất cả chữ/logo')
+			if code == 0 and os.path.isfile(json_out):
+				try:
+					raw_list = json.loads(Path(json_out).read_text(encoding='utf-8'))
+					boxes = [tuple(float(x) for x in b) for b in raw_list if len(b) == 4]
+					if boxes:
+						self._cover_regions = boxes
+						self.btn_pick_cover_region.setText(f'Chọn vùng che ({len(boxes)})')
+						if self.combo_cover_mode.currentData() == 'none':
+							idx = self.combo_cover_mode.findData('blur')
+							if idx >= 0:
+								self.combo_cover_mode.setCurrentIndex(idx)
+						self.chk_step_sub.setChecked(True)
+						self.log_box.appendPlainText(f'Đã tự động phát hiện {len(boxes)} vùng chữ/logo! (Bấm "Chọn vùng che" nếu muốn xem hoặc bỏ bớt).')
+					else:
+						QMessageBox.information(self, 'Kết quả quét', 'Không phát hiện chữ hoặc logo tĩnh nào nổi bật trên ảnh/video này.')
+				except Exception as exc:
+					QMessageBox.warning(self, 'Lỗi quét', str(exc))
+			else:
+				QMessageBox.warning(self, 'Lỗi quét', 'Không thể chạy quét tự động chữ/logo.')
+			try:
+				os.remove(json_out)
+			except OSError:
+				pass
+
+		proc.finished.connect(_done)
+		proc.start(
+			sys.executable,
+			[str(BASE_DIR / 'subtitle_processor.py'), '--action', 'detect-regions', '--input', self.target_path, '--output', json_out],
+		)
+		self._detect_cover_proc = proc
+
+	def _open_cover_region_picker(self) -> None:
+		if not self.target_path or not os.path.isfile(self.target_path):
+			QMessageBox.warning(self, 'Chưa có Ảnh / Video đích', 'Vui lòng chọn Ảnh hoặc Video đích ở mục 2 để lấy khung hình chọn vùng che.')
+			return
+
+		if self._is_video_file(self.target_path):
+			cap = cv2.VideoCapture(self.target_path)
+			total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+			if total > 15:
+				cap.set(cv2.CAP_PROP_POS_FRAMES, min(total // 4, 60))
+			ok, frame = cap.read()
+			cap.release()
+			if not ok or frame is None:
+				QMessageBox.warning(self, 'Lỗi đọc video', 'Không trích xuất được khung hình từ video đích.')
+				return
 		else:
-			self.log_box.appendPlainText(f'Đang đổi giọng trực tiếp trên video đích: {self.target_path}')
-		if not self._apply_voice_postprocess(source_video=source_video):
-			self._set_media_buttons_running(False)
+			frame = cv2.imread(self.target_path)
+			if frame is None:
+				QMessageBox.warning(self, 'Lỗi đọc ảnh', 'Không đọc được ảnh đích.')
+				return
 
-	def _start_media_job(self, job_mode: str = 'full') -> None:
-		if not self.source_path or not os.path.isfile(self.source_path):
-			QMessageBox.warning(self, 'Thiếu thông tin', 'Vui lòng chọn Ảnh khuôn mặt mẫu (Nguồn).')
-			return
+		pix = cv_frame_to_pixmap(frame, 680, 520)
+		dlg = QDialog(self)
+		dlg.setWindowTitle('Kéo chuột khoanh nhiều vùng che/xóa (Logo, Watermark, Phụ đề gốc)')
+		dlg.setStyleSheet(FLUENT_DARK_QSS)
+		vlay = QVBoxLayout(dlg)
+
+		info_lbl = QLabel(
+			'Bấm "Tự động quét chữ & logo" hoặc kéo chuột trái vẽ thêm vùng che (#1, #2, #3...). '
+			'Click chuột phải vào khung để xóa riêng khung đó.'
+		)
+		info_lbl.setProperty('class', 'Muted')
+		vlay.addWidget(info_lbl)
+
+		canvas = RegionSelectCanvas(pix, self._cover_regions)
+		canvas_row = QHBoxLayout()
+		canvas_row.addStretch()
+		canvas_row.addWidget(canvas)
+		canvas_row.addStretch()
+		vlay.addLayout(canvas_row)
+
+		btn_row = QHBoxLayout()
+		btn_auto_det = QPushButton('Tự động quét chữ & logo')
+		btn_auto_det.setProperty('class', 'SecondaryBtn')
+
+		btn_b18 = QPushButton('+ Dải dưới 18%')
+		btn_b18.setProperty('class', 'SecondaryBtn')
+		btn_b18.clicked.connect(lambda: canvas.add_norm_box((0.04, 0.78, 0.92, 0.18)))
+
+		btn_undo = QPushButton('Xóa vùng cuối')
+		btn_undo.setProperty('class', 'SecondaryBtn')
+		btn_undo.clicked.connect(canvas.remove_last_box)
+
+		btn_clear = QPushButton('Xóa hết')
+		btn_clear.setProperty('class', 'SecondaryBtn')
+		btn_clear.clicked.connect(canvas.clear_boxes)
+
+		btn_ok = QPushButton(f'Áp dụng ({len(self._cover_regions)} vùng)')
+		btn_ok.setProperty('class', 'PrimaryBtn')
+		btn_cancel = QPushButton('Hủy')
+		btn_cancel.setProperty('class', 'SecondaryBtn')
+
+		canvas.regions_changed.connect(lambda boxes: btn_ok.setText(f'Áp dụng ({len(boxes)} vùng)'))
+
+		def _run_dlg_detect() -> None:
+			btn_auto_det.setEnabled(False)
+			btn_auto_det.setText('Đang quét...')
+			fd, j_out = tempfile.mkstemp(prefix='df_detdlg_', suffix='.json')
+			os.close(fd)
+			dproc = QProcess(dlg)
+			dproc.setWorkingDirectory(str(BASE_DIR))
+
+			def _det_done(code: int, _st) -> None:
+				btn_auto_det.setEnabled(True)
+				btn_auto_det.setText('Tự động quét chữ & logo')
+				if code == 0 and os.path.isfile(j_out):
+					try:
+						raw_list = json.loads(Path(j_out).read_text(encoding='utf-8'))
+						boxes = [tuple(float(x) for x in b) for b in raw_list if len(b) == 4]
+						if boxes:
+							canvas.clear_boxes()
+							for b in boxes:
+								canvas.add_norm_box(b)
+						else:
+							QMessageBox.information(dlg, 'Kết quả quét', 'Không phát hiện thêm chữ hoặc logo tĩnh nào.')
+					except Exception as exc:
+						QMessageBox.warning(dlg, 'Lỗi quét', str(exc))
+				try:
+					os.remove(j_out)
+				except OSError:
+					pass
+
+			dproc.finished.connect(_det_done)
+			dproc.start(
+				sys.executable,
+				[str(BASE_DIR / 'subtitle_processor.py'), '--action', 'detect-regions', '--input', self.target_path, '--output', j_out],
+			)
+
+		btn_auto_det.clicked.connect(_run_dlg_detect)
+
+		btn_row.addWidget(btn_auto_det)
+		btn_row.addWidget(btn_b18)
+		btn_row.addWidget(btn_undo)
+		btn_row.addWidget(btn_clear)
+		btn_row.addStretch()
+		btn_row.addWidget(btn_cancel)
+		btn_row.addWidget(btn_ok)
+		vlay.addLayout(btn_row)
+
+		btn_cancel.clicked.connect(dlg.reject)
+
+		def _accept() -> None:
+			chosen = canvas.get_norm_boxes()
+			if not chosen:
+				QMessageBox.warning(dlg, 'Chưa có vùng che', 'Vui lòng kéo chuột chọn ít nhất 1 vùng trên khung hình.')
+				return
+			self._cover_regions = chosen
+			self.btn_pick_cover_region.setText(f'Chọn vùng che ({len(chosen)})')
+			if self.combo_cover_mode.currentData() == 'none':
+				idx = self.combo_cover_mode.findData('blur')
+				if idx >= 0:
+					self.combo_cover_mode.setCurrentIndex(idx)
+			self.log_box.appendPlainText(f'Đã chọn {len(chosen)} vùng che: {chosen}')
+			dlg.accept()
+
+		btn_ok.clicked.connect(_accept)
+		dlg.exec()
+
+	def _start_media_job(self) -> None:
 		if not self.target_path or not os.path.isfile(self.target_path):
 			QMessageBox.warning(self, 'Thiếu thông tin', 'Vui lòng chọn Ảnh hoặc Video đích.')
 			return
@@ -1612,41 +1986,351 @@ class FaceFusionDesktopApp(QMainWindow):
 			return
 
 		is_video = self._is_video_file(self.target_path)
+		do_face = self.chk_step_face.isChecked()
+		do_voice = self.chk_step_voice.isChecked() and is_video
+		do_sub = self.chk_step_sub.isChecked() and (is_video or self.combo_cover_mode.currentData() != 'none')
+
+		if not (do_face or do_voice or do_sub):
+			QMessageBox.warning(self, 'Chưa chọn thao tác', 'Vui lòng tích chọn ít nhất 1 bước (1. Ghép mặt, 2. Đổi giọng hoặc 3. Phụ đề / Che chữ).')
+			return
+
+		if do_face and not self._multi_face_mappings and (not self.source_path or not os.path.isfile(self.source_path)):
+			QMessageBox.warning(self, 'Thiếu thông tin', 'Vui lòng chọn Ảnh khuôn mặt mẫu (Nguồn) hoặc cấu hình "Ghép nhiều mặt" cho bước 1.')
+			return
+
 		voice_mode = self.combo_voice_mode.currentData()
-		if job_mode == 'full' and is_video and voice_mode == 'replace_audio':
-			audio_path = self.txt_audio_replace.text().strip()
-			if not audio_path or not os.path.isfile(audio_path):
-				QMessageBox.warning(self, 'Thiếu file âm thanh', 'Vui lòng chọn file âm thanh thay thế (.mp3, .wav, .m4a...) hợp lệ.')
+		if do_voice:
+			if voice_mode == 'original':
+				QMessageBox.information(self, 'Chưa chọn giọng mới', 'Bạn đang tích bước "2. Đổi giọng" — vui lòng chọn giọng mới ở mục Giọng nói (Video) hoặc bỏ tích bước 2.')
 				return
-		if job_mode == 'full' and is_video and voice_mode == 'vieneu_clone':
-			ref_path = self.txt_clone_ref.text().strip()
-			if not ref_path or not os.path.isfile(ref_path):
-				QMessageBox.warning(self, 'Thiếu file giọng mẫu', 'Vui lòng chọn file âm thanh hoặc video mẫu (3-5 giây) để nhái giọng.')
-				return
+			if voice_mode == 'replace_audio':
+				audio_path = self.txt_audio_replace.text().strip()
+				if not audio_path or not os.path.isfile(audio_path):
+					QMessageBox.warning(self, 'Thiếu file âm thanh', 'Vui lòng chọn file âm thanh thay thế (.mp3, .wav, .m4a...) hợp lệ.')
+					return
+			if voice_mode == 'vieneu_clone':
+				ref_path = self.txt_clone_ref.text().strip()
+				if not ref_path or not os.path.isfile(ref_path):
+					QMessageBox.warning(self, 'Thiếu file giọng mẫu', 'Vui lòng chọn file âm thanh hoặc video mẫu (3-5 giây) để nhái giọng.')
+					return
+
+		if do_sub and not self._needs_subtitle_step():
+			QMessageBox.information(self, 'Chưa cấu hình phụ đề / che chữ', 'Bạn đang tích bước "3. Phụ đề / Che chữ" — vui lòng tích "Phụ đề khớp tiếng" hoặc chọn kiểu "Che phụ đề gốc".')
+			return
 
 		self.output_path = out_path
-		self._current_job_mode = job_mode
+		self._step_queue = []
+		if do_face:
+			self._step_queue.append('face')
+		if do_voice:
+			self._step_queue.append('voice')
+		if do_sub:
+			self._step_queue.append('sub')
 
-		if is_video:
-			face_path, _, _ = self._get_stage_paths(out_path, voice_mode)
-			self._current_face_output = face_path
-			if job_mode == 'full' and self.chk_reuse_face.isChecked() and os.path.isfile(face_path):
-				self.log_box.clear()
-				self.log_box.appendPlainText(f'Đã tìm thấy bản ghép mặt có sẵn: {face_path}')
-				self.log_box.appendPlainText('Bỏ qua bước ghép mặt GPU — chuyển thẳng sang bước giọng nói & xuất file...')
-				if voice_mode == 'original':
-					shutil.copy2(face_path, self.output_path)
-					self._finalize_media_success()
-					return
-				if self._apply_voice_postprocess(source_video=face_path):
-					return
-				self._finalize_media_success()
-				return
-			face_target_out = face_path
+		face_path, _, _ = self._get_stage_paths(out_path, voice_mode)
+		self._current_face_output = face_path if is_video else out_path
+
+		# Determine starting video when skipping face swap
+		if not do_face:
+			if os.path.isfile(out_path) and not do_voice:
+				self._current_stage_video = out_path
+			elif self.chk_reuse_face.isChecked() and os.path.isfile(face_path):
+				self._current_stage_video = face_path
+			else:
+				self._current_stage_video = self.target_path
 		else:
-			self._current_face_output = out_path
-			face_target_out = out_path
+			self._current_stage_video = self.target_path
 
+		step_names = {'face': '1. Ghép mặt', 'voice': '2. Đổi giọng', 'sub': '3. Phụ đề / Che chữ'}
+		plan_str = ' → '.join(step_names[s] for s in self._step_queue)
+		self.log_box.clear()
+		self.log_box.appendPlainText(f'Trình tự thực hiện: {plan_str}')
+		self._run_next_pipeline_step()
+
+	def _run_next_pipeline_step(self) -> None:
+		if not self._step_queue:
+			self._finalize_media_success()
+			return
+
+		step = self._step_queue.pop(0)
+		is_video = self._is_video_file(self.target_path)
+
+		if step == 'face':
+			face_out = self._current_face_output
+			# Reuse existing face video only if user checked reuse AND there are more steps queued after face
+			if is_video and self._step_queue and self.chk_reuse_face.isChecked() and os.path.isfile(face_out):
+				self.log_box.appendPlainText(f'Bỏ qua bước 1 (dùng lại bản ghép mặt đã có): {face_out}')
+				self._current_stage_video = face_out
+				self._run_next_pipeline_step()
+				return
+			self._launch_face_swap_process(face_out)
+			return
+
+		if step == 'voice':
+			if not self._apply_voice_postprocess(source_video=self._current_stage_video):
+				self._set_media_buttons_running(False)
+				self._step_queue.clear()
+			return
+
+		if step == 'sub':
+			if not self._apply_subtitle_postprocess(source_video=self._current_stage_video):
+				self._set_media_buttons_running(False)
+				self._step_queue.clear()
+			return
+
+	def _clear_multi_face_mappings(self) -> None:
+		self._multi_face_mappings = []
+		if hasattr(self, 'btn_multi_face'):
+			self.btn_multi_face.setText('Ghép nhiều mặt')
+		if self._multi_face_thumb_dir and os.path.isdir(self._multi_face_thumb_dir):
+			shutil.rmtree(self._multi_face_thumb_dir, ignore_errors=True)
+		self._multi_face_thumb_dir = ''
+
+	def _open_multi_face_dialog(self) -> None:
+		if not self.target_path or not os.path.isfile(self.target_path):
+			QMessageBox.warning(self, 'Chưa có Ảnh / Video đích', 'Vui lòng chọn Ảnh hoặc Video đích ở mục 2 trước khi quét nhiều khuôn mặt.')
+			return
+
+		dlg = QDialog(self)
+		dlg.setWindowTitle('Ghép nhiều khuôn mặt — Gán ảnh riêng cho từng nhân vật')
+		dlg.resize(680, 480)
+		dlg.setStyleSheet(FLUENT_DARK_QSS)
+		vlay = QVBoxLayout(dlg)
+
+		info_lbl = QLabel(
+			'Mỗi nhân vật được phát hiện bên dưới có thể gán 1 ảnh khuôn mặt thay thế riêng.\n'
+			'Nhân vật nào để trống sẽ giữ nguyên khuôn mặt gốc.'
+		)
+		info_lbl.setProperty('class', 'Muted')
+		vlay.addWidget(info_lbl)
+
+		scroll = QScrollArea()
+		scroll.setWidgetResizable(True)
+		scroll.setStyleSheet('QScrollArea { border: 1px solid #223047; border-radius: 8px; background: #0B0F18; }')
+		container = QWidget()
+		list_lay = QVBoxLayout(container)
+		list_lay.setSpacing(10)
+		list_lay.setContentsMargins(10, 10, 10, 10)
+		scroll.setWidget(container)
+		vlay.addWidget(scroll, 1)
+
+		status_lbl = QLabel('Đang quét khuôn mặt trên ảnh / video đích...')
+		status_lbl.setProperty('class', 'Muted')
+		vlay.addWidget(status_lbl)
+
+		btn_row = QHBoxLayout()
+		btn_rescan = QPushButton('Quét lại')
+		btn_rescan.setProperty('class', 'SecondaryBtn')
+		btn_clear_all = QPushButton('Bỏ chế độ nhiều mặt')
+		btn_clear_all.setProperty('class', 'SecondaryBtn')
+		btn_cancel = QPushButton('Đóng')
+		btn_cancel.setProperty('class', 'SecondaryBtn')
+		btn_save = QPushButton('Áp dụng')
+		btn_save.setProperty('class', 'PrimaryBtn')
+		btn_row.addWidget(btn_rescan)
+		btn_row.addWidget(btn_clear_all)
+		btn_row.addStretch()
+		btn_row.addWidget(btn_cancel)
+		btn_row.addWidget(btn_save)
+		vlay.addLayout(btn_row)
+
+		row_widgets: List[dict] = []
+		existing_by_key = {(m['frame'], m['position']): m['source'] for m in self._multi_face_mappings}
+
+		def _populate(items: List[dict]) -> None:
+			while list_lay.count():
+				child = list_lay.takeAt(0)
+				if child.widget():
+					child.widget().deleteLater()
+			row_widgets.clear()
+
+			if not items:
+				empty_lbl = QLabel('Không phát hiện khuôn mặt nào trong ảnh / video đích.')
+				empty_lbl.setProperty('class', 'Muted')
+				list_lay.addWidget(empty_lbl)
+				list_lay.addStretch()
+				return
+
+			for it in items:
+				card = QFrame()
+				card.setProperty('class', 'Card')
+				hl = QHBoxLayout(card)
+				hl.setContentsMargins(10, 8, 10, 8)
+				hl.setSpacing(10)
+
+				thumb_lbl = QLabel()
+				thumb_lbl.setFixedSize(68, 68)
+				thumb_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+				thumb_lbl.setStyleSheet('border: 1px solid #2A3B57; border-radius: 8px; background: #0A0D14;')
+				if os.path.isfile(it.get('thumb', '')):
+					px = QPixmap(it['thumb']).scaled(64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+					thumb_lbl.setPixmap(px)
+
+				meta_lbl = QLabel(f"Nhân vật #{it['id']}\nKhung #{it['frame']} · Vị trí #{it['position'] + 1}")
+				meta_lbl.setFixedWidth(125)
+				meta_lbl.setStyleSheet('font-weight: 600; color: #E2E8F0; font-size: 12px;')
+
+				txt_src = QLineEdit()
+				txt_src.setPlaceholderText('Để trống = giữ nguyên mặt gốc')
+				prev_src = existing_by_key.get((it['frame'], it['position']), '')
+				if prev_src:
+					txt_src.setText(prev_src)
+
+				btn_pick = QPushButton('Chọn ảnh')
+				btn_pick.setProperty('class', 'SecondaryBtn')
+				btn_del = QPushButton('Xóa')
+				btn_del.setProperty('class', 'SecondaryBtn')
+
+				def _make_pick(le: QLineEdit):
+					def _do():
+						p, _ = QFileDialog.getOpenFileName(dlg, 'Chọn ảnh khuôn mặt thay thế', '', 'Ảnh (*.jpg *.jpeg *.png *.webp *.bmp)')
+						if p:
+							le.setText(p)
+					return _do
+
+				btn_pick.clicked.connect(_make_pick(txt_src))
+				btn_del.clicked.connect(txt_src.clear)
+
+				hl.addWidget(thumb_lbl)
+				hl.addWidget(meta_lbl)
+				hl.addWidget(txt_src, 1)
+				hl.addWidget(btn_pick)
+				hl.addWidget(btn_del)
+				list_lay.addWidget(card)
+
+				row_widgets.append({'item': it, 'edit': txt_src})
+			list_lay.addStretch()
+
+		def _run_scan() -> None:
+			btn_rescan.setEnabled(False)
+			btn_save.setEnabled(False)
+			status_lbl.setText('Đang dùng AI quét tất cả các khuôn mặt trong ảnh / video đích...')
+			if self._multi_face_thumb_dir and os.path.isdir(self._multi_face_thumb_dir):
+				shutil.rmtree(self._multi_face_thumb_dir, ignore_errors=True)
+			tdir = tempfile.mkdtemp(prefix='df_mfthumbs_')
+			self._multi_face_thumb_dir = tdir
+			fd, j_out = tempfile.mkstemp(prefix='df_mfscan_', suffix='.json')
+			os.close(fd)
+
+			sproc = QProcess(dlg)
+			sproc.setWorkingDirectory(str(BASE_DIR))
+			sproc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+
+			def _scan_done(code: int, _st) -> None:
+				btn_rescan.setEnabled(True)
+				btn_save.setEnabled(True)
+				if code == 0 and os.path.isfile(j_out):
+					try:
+						items = json.loads(Path(j_out).read_text(encoding='utf-8'))
+						status_lbl.setText(f'Đã tìm thấy {len(items)} nhân vật khác nhau.')
+						_populate(items)
+					except Exception as exc:
+						status_lbl.setText(f'Lỗi đọc kết quả quét: {exc}')
+				else:
+					status_lbl.setText('Không thể quét khuôn mặt trên tệp này.')
+				try:
+					os.remove(j_out)
+				except OSError:
+					pass
+
+			sproc.finished.connect(_scan_done)
+			sproc.start(
+				sys.executable,
+				[
+					str(BASE_DIR / 'multi_face_scanner.py'),
+					'--input',
+					self.target_path,
+					'--output',
+					j_out,
+					'--thumb-dir',
+					tdir,
+					'--provider',
+					str(self.combo_provider.currentData() or self.default_provider),
+				],
+			)
+
+		btn_rescan.clicked.connect(_run_scan)
+		btn_cancel.clicked.connect(dlg.reject)
+
+		def _clear_and_close() -> None:
+			self._clear_multi_face_mappings()
+			self.log_box.appendPlainText('Đã chuyển về chế độ ghép 1 khuôn mặt mặc định.')
+			dlg.accept()
+
+		def _save_and_close() -> None:
+			mappings: List[dict] = []
+			for rw in row_widgets:
+				src_p = rw['edit'].text().strip()
+				if src_p and os.path.isfile(src_p):
+					it = rw['item']
+					mappings.append({
+						'id': it['id'],
+						'frame': it['frame'],
+						'position': it['position'],
+						'source': src_p,
+					})
+			self._multi_face_mappings = mappings
+			if mappings:
+				self.btn_multi_face.setText(f'Ghép nhiều mặt ({len(mappings)})')
+				self.chk_step_face.setChecked(True)
+				self.log_box.appendPlainText(f'Đã cấu hình ghép {len(mappings)} khuôn mặt khác nhau.')
+			else:
+				self.btn_multi_face.setText('Ghép nhiều mặt')
+			dlg.accept()
+
+		btn_clear_all.clicked.connect(_clear_and_close)
+		btn_save.clicked.connect(_save_and_close)
+		QTimer.singleShot(120, _run_scan)
+		dlg.exec()
+
+	def _launch_face_swap_process(self, face_target_out: str) -> None:
+		self._multi_face_prev_temp = ''
+		if self._multi_face_mappings:
+			self._multi_face_queue = list(self._multi_face_mappings)
+			self._multi_face_total = len(self._multi_face_queue)
+			self._launch_next_multi_face_pass(self.target_path, face_target_out)
+			return
+
+		self._multi_face_queue = []
+		self._multi_face_total = 0
+		self._multi_face_cur_out = face_target_out
+		self._start_single_facefusion_pass(
+			source_img=self.source_path,
+			target_media=self.target_path,
+			output_media=face_target_out,
+			ref_frame=None,
+			ref_pos=None,
+			label='Bước 1 (Ghép khuôn mặt)',
+		)
+
+	def _launch_next_multi_face_pass(self, current_input: str, final_face_out: str) -> None:
+		item = self._multi_face_queue.pop(0)
+		pass_num = self._multi_face_total - len(self._multi_face_queue)
+		if self._multi_face_queue:
+			p = Path(final_face_out)
+			pass_out = str(p.with_name(f'{p.stem}__mf_pass_{pass_num}{p.suffix}'))
+		else:
+			pass_out = final_face_out
+		self._multi_face_cur_out = pass_out
+		self._start_single_facefusion_pass(
+			source_img=item['source'],
+			target_media=current_input,
+			output_media=pass_out,
+			ref_frame=item['frame'],
+			ref_pos=item['position'],
+			label=f"Bước 1 (Ghép nhiều mặt — Nhân vật {pass_num}/{self._multi_face_total})",
+		)
+
+	def _start_single_facefusion_pass(
+		self,
+		source_img: str,
+		target_media: str,
+		output_media: str,
+		ref_frame: Optional[int],
+		ref_pos: Optional[int],
+		label: str,
+	) -> None:
+		is_video = self._is_video_file(target_media)
 		processors = ['face_swapper']
 		if self.chk_enhance.isChecked():
 			processors.append('face_enhancer')
@@ -1662,11 +2346,11 @@ class FaceFusionDesktopApp(QMainWindow):
 			str(BASE_DIR / 'facefusion.py'),
 			'headless-run',
 			'--source-paths',
-			self.source_path,
+			source_img,
 			'--target-path',
-			self.target_path,
+			target_media,
 			'--output-path',
-			face_target_out,
+			output_media,
 			'--processors',
 			*processors,
 			'--face-swapper-pixel-boost',
@@ -1682,6 +2366,17 @@ class FaceFusionDesktopApp(QMainWindow):
 			'--video-memory-strategy',
 			'moderate',
 		]
+		if ref_frame is not None and ref_pos is not None:
+			args.extend([
+				'--face-selector-mode',
+				'reference',
+				'--face-selector-order',
+				'left-right',
+				'--reference-frame-number',
+				str(ref_frame),
+				'--reference-face-position',
+				str(ref_pos),
+			])
 		if is_video:
 			args.extend(['--output-audio-encoder', 'aac'])
 		if self.chk_clean_mask.isChecked():
@@ -1693,12 +2388,9 @@ class FaceFusionDesktopApp(QMainWindow):
 				'0.5',
 			])
 
-		self.log_box.clear()
-		self.log_box.appendPlainText(f'Giai đoạn 1 (Ghép khuôn mặt) — Phần cứng: {provider.upper()}...')
-		if is_video:
-			self.log_box.appendPlainText(f'Lưu riêng bản ghép mặt tại: {face_target_out}')
+		self.log_box.appendPlainText(f'{label} — Phần cứng: {provider.upper()}...')
 		self.progress_bar.setRange(0, 0)
-		self.lbl_progress_stage.setText('Giai đoạn 1: Đang khởi tạo ghép khuôn mặt...')
+		self.lbl_progress_stage.setText(f'{label}...')
 		self.lbl_progress_pct.setText('...')
 		self._set_media_buttons_running(True)
 
@@ -1710,6 +2402,8 @@ class FaceFusionDesktopApp(QMainWindow):
 		self.process.start(sys.executable, args)
 
 	def _stop_media_job(self) -> None:
+		self._step_queue.clear()
+		self._multi_face_queue.clear()
 		if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
 			self.process.kill()
 			self.process.waitForFinished(1500)
@@ -1719,6 +2413,11 @@ class FaceFusionDesktopApp(QMainWindow):
 			self.audio_process.waitForFinished(1500)
 			self._cleanup_temp_audio()
 			self.log_box.appendPlainText('Đã dừng tác vụ xử lý giọng nói.')
+		if self.subtitle_process and self.subtitle_process.state() != QProcess.ProcessState.NotRunning:
+			self.subtitle_process.kill()
+			self.subtitle_process.waitForFinished(1500)
+			self._cleanup_temp_subtitle()
+			self.log_box.appendPlainText('Đã dừng tác vụ phụ đề / che chữ gốc.')
 
 	def _on_voice_mode_changed(self) -> None:
 		mode = self.combo_voice_mode.currentData()
@@ -1727,6 +2426,8 @@ class FaceFusionDesktopApp(QMainWindow):
 		self.vieneu_preset_row.setVisible(mode == 'vieneu_preset')
 		self.vieneu_clone_row.setVisible(mode == 'vieneu_clone')
 		self.ai_voice_row.setVisible(is_ai_voice)
+		if hasattr(self, 'chk_step_voice'):
+			self.chk_step_voice.setChecked(mode != 'original')
 		if not is_ai_voice:
 			self.slider_pitch.blockSignals(True)
 			self.slider_pitch.setValue(0)
@@ -2141,6 +2842,104 @@ class FaceFusionDesktopApp(QMainWindow):
 			if clean:
 				self.log_box.appendPlainText(clean)
 
+	def _cleanup_temp_subtitle(self) -> None:
+		self._cleanup_temp_script()
+		if self._pending_sub_temp and os.path.isfile(self._pending_sub_temp):
+			try:
+				os.remove(self._pending_sub_temp)
+			except OSError:
+				pass
+		self._pending_sub_temp = ''
+
+	def _apply_subtitle_postprocess(self, source_video: Optional[str] = None) -> bool:
+		if not self._needs_subtitle_step():
+			return False
+		input_video = source_video or self.output_path
+		if not input_video or not os.path.isfile(input_video):
+			return False
+
+		out_p = Path(self.output_path)
+		temp_out = str(out_p.with_name(f'{out_p.stem}__sub_tmp{out_p.suffix}'))
+		self._pending_sub_temp = temp_out
+		_, transcript_path, _ = self._get_stage_paths(self.output_path, self.combo_voice_mode.currentData() or 'original')
+		base = out_p.stem[:-7] if out_p.stem.endswith('_ketqua') else out_p.stem
+		srt_path = str(out_p.with_name(f'{base}.srt'))
+		box_str = ';'.join(','.join(f'{v:.4f}' for v in b) for b in self._cover_regions)
+
+		cmd_args = [
+			str(BASE_DIR / 'subtitle_processor.py'),
+			'--input',
+			input_video,
+			'--output',
+			temp_out,
+			'--sub-style',
+			str(self.combo_sub_style.currentData()),
+			'--sub-position',
+			str(self.combo_sub_pos.currentData()),
+			'--cover-mode',
+			str(self.combo_cover_mode.currentData()),
+			'--cover-box',
+			box_str,
+			'--save-transcript',
+			transcript_path,
+			'--save-srt',
+			srt_path,
+		]
+		if self.chk_add_subtitle.isChecked():
+			cmd_args.append('--add-subtitle')
+		script_tmp = self._write_temp_ai_script()
+		if script_tmp:
+			cmd_args.extend(['--script-file', script_tmp])
+
+		self.progress_bar.setRange(0, 0)
+		self.lbl_progress_stage.setText('Đang tạo phụ đề & che chữ gốc...')
+		self.lbl_progress_pct.setText('...')
+		self._set_media_buttons_running(True)
+
+		self.subtitle_process = QProcess(self)
+		self.subtitle_process.setWorkingDirectory(str(BASE_DIR))
+		self.subtitle_process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+		self.subtitle_process.readyReadStandardOutput.connect(self._on_subtitle_output)
+		self.subtitle_process.finished.connect(self._on_subtitle_process_finished)
+		self.subtitle_process.start(sys.executable, cmd_args)
+		return True
+
+	def _on_subtitle_output(self) -> None:
+		if not self.subtitle_process:
+			return
+		raw = bytes(self.subtitle_process.readAllStandardOutput()).decode('utf-8', errors='replace')
+		for line in raw.splitlines():
+			clean = line.strip()
+			if clean:
+				self.log_box.appendPlainText(clean)
+
+	def _on_subtitle_process_finished(self, exit_code: int, _exit_status) -> None:
+		self._cleanup_temp_script()
+		self._set_media_buttons_running(False)
+		self.progress_bar.setRange(0, 100)
+		if exit_code == 0 and self._pending_sub_temp and os.path.isfile(self._pending_sub_temp):
+			try:
+				os.replace(self._pending_sub_temp, self.output_path)
+				self._pending_sub_temp = ''
+				self._current_stage_video = self.output_path
+				self.log_box.appendPlainText('Đã hoàn tất bước 3 (Phụ đề / Che chữ gốc)!')
+			except OSError as exc:
+				self._cleanup_temp_subtitle()
+				self.log_box.appendPlainText(f'Không thể ghi đè file kết quả sau khi tạo phụ đề: {exc}')
+			self._run_next_pipeline_step()
+		else:
+			self._step_queue.clear()
+			err_out = ''
+			if self.subtitle_process:
+				err_out = bytes(self.subtitle_process.readAllStandardOutput()).decode('utf-8', errors='replace').strip()
+			self._cleanup_temp_subtitle()
+			self.lbl_progress_stage.setText('Bước 3 có lỗi (Video bước trước vẫn được giữ nguyên)')
+			if err_out:
+				self.log_box.appendPlainText(f'Lỗi xử lý phụ đề (mã {exit_code}): {err_out[-400:]}')
+			else:
+				self.log_box.appendPlainText(f'Xử lý phụ đề kết thúc với mã: {exit_code}.')
+			self.btn_open_folder.setEnabled(True)
+
 	def _on_audio_process_finished(self, exit_code: int, _exit_status) -> None:
 		self._cleanup_temp_script()
 		self._set_media_buttons_running(False)
@@ -2149,21 +2948,23 @@ class FaceFusionDesktopApp(QMainWindow):
 			try:
 				os.replace(self._pending_audio_temp, self.output_path)
 				self._pending_audio_temp = ''
-				self.log_box.appendPlainText('Đã hoàn tất xử lý giọng nói và ghép video!')
+				self._current_stage_video = self.output_path
+				self.log_box.appendPlainText('Đã hoàn tất bước 2 (Đổi giọng nói)!')
 			except OSError as exc:
 				self._cleanup_temp_audio()
 				self.log_box.appendPlainText(f'Không thể ghi đè file kết quả sau khi đổi giọng: {exc}')
-			self._finalize_media_success()
+			self._run_next_pipeline_step()
 		else:
+			self._step_queue.clear()
 			err_out = ''
 			if self.audio_process:
 				err_out = bytes(self.audio_process.readAllStandardOutput()).decode('utf-8', errors='replace').strip()
 			self._cleanup_temp_audio()
-			self.lbl_progress_stage.setText('Bước giọng nói có lỗi (Bản ghép mặt vẫn được giữ nguyên)')
+			self.lbl_progress_stage.setText('Bước 2 có lỗi (Bản ghép mặt vẫn được giữ nguyên)')
 			if err_out:
 				self.log_box.appendPlainText(f'Lỗi xử lý giọng nói (mã {exit_code}): {err_out[-400:]}')
 			else:
-				self.log_box.appendPlainText(f'Xử lý giọng nói kết thúc với mã: {exit_code}. Bản ghép mặt vẫn được giữ nguyên, bạn có thể bấm "Chỉ đổi giọng" để thử lại.')
+				self.log_box.appendPlainText(f'Xử lý giọng nói kết thúc với mã: {exit_code}.')
 			self.btn_open_folder.setEnabled(True)
 
 	def _finalize_media_success(self) -> None:
@@ -2213,34 +3014,33 @@ class FaceFusionDesktopApp(QMainWindow):
 	def _on_process_finished(self, exit_code: int, _exit_status) -> None:
 		self._set_media_buttons_running(False)
 		self.progress_bar.setRange(0, 100)
-		face_out = self._current_face_output or self.output_path
-		if exit_code == 0 and os.path.isfile(face_out):
-			is_video = self._is_video_file(self.target_path)
-			if is_video and self._current_job_mode == 'face_only':
-				self.progress_bar.setValue(100)
-				self.lbl_progress_stage.setText('Hoàn tất Giai đoạn 1 (Ghép mặt)!')
-				self.lbl_progress_pct.setText('100%')
-				self.btn_open_result.setEnabled(True)
-				self.btn_open_folder.setEnabled(True)
-				self.log_box.appendPlainText(f'Đã lưu riêng bản ghép mặt: {face_out}')
-				self.log_box.appendPlainText('Bạn có thể bấm "Chỉ đổi giọng" để ghép thêm giọng nói mà không cần ghép mặt lại.')
-				os.startfile(face_out)
+		cur_out = self._multi_face_cur_out or self._current_face_output or self.output_path
+		if self._multi_face_prev_temp and os.path.isfile(self._multi_face_prev_temp):
+			try:
+				os.remove(self._multi_face_prev_temp)
+			except OSError:
+				pass
+			self._multi_face_prev_temp = ''
+
+		if exit_code == 0 and os.path.isfile(cur_out):
+			if self._multi_face_queue:
+				self._multi_face_prev_temp = cur_out
+				self._launch_next_multi_face_pass(cur_out, self._current_face_output or self.output_path)
 				return
 
-			if is_video:
-				if self.combo_voice_mode.currentData() == 'original':
-					if os.path.abspath(face_out) != os.path.abspath(self.output_path):
-						try:
-							shutil.copy2(face_out, self.output_path)
-						except OSError as exc:
-							self.log_box.appendPlainText(f'Lỗi sao chép file kết quả: {exc}')
-					self._finalize_media_success()
-					return
-				if self._apply_voice_postprocess(source_video=face_out):
-					return
-
-			self._finalize_media_success()
+			face_out = self._current_face_output or self.output_path
+			self._current_stage_video = face_out
+			self.log_box.appendPlainText(f'Đã hoàn tất bước 1 (Ghép mặt): {face_out}')
+			if not self._step_queue:
+				if os.path.abspath(face_out) != os.path.abspath(self.output_path):
+					try:
+						shutil.copy2(face_out, self.output_path)
+					except OSError as exc:
+						self.log_box.appendPlainText(f'Lỗi sao chép file kết quả: {exc}')
+			self._run_next_pipeline_step()
 		else:
+			self._step_queue.clear()
+			self._multi_face_queue.clear()
 			self.lbl_progress_stage.setText('Đã dừng / Có lỗi')
 			self.log_box.appendPlainText(f'Tiến trình kết thúc với mã: {exit_code}')
 
@@ -2384,7 +3184,11 @@ def main() -> None:
 	if icon_path.is_file():
 		app.setWindowIcon(QIcon(str(icon_path)))
 	window = FaceFusionDesktopApp()
-	window.show()
+	screen = app.primaryScreen()
+	if screen is not None and (screen.availableGeometry().width() <= 1366 or screen.availableGeometry().height() <= 768):
+		window.showMaximized()
+	else:
+		window.show()
 	if sys.platform.startswith('win'):
 		try:
 			import ctypes
