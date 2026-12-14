@@ -3,7 +3,14 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
+
+for _stream in (sys.stdout, sys.stderr):
+	if _stream is not None and hasattr(_stream, 'reconfigure'):
+		try:
+			_stream.reconfigure(encoding='utf-8', errors='replace')
+		except Exception:
+			pass
 
 BASE_DIR = Path(__file__).resolve().parent
 os.chdir(BASE_DIR)
@@ -32,6 +39,25 @@ import cv2
 import numpy as np
 
 
+def cv2_imread_unicode(path: str) -> Optional[np.ndarray]:
+	try:
+		data = np.fromfile(path, dtype=np.uint8)
+		if data.size == 0:
+			return None
+		return cv2.imdecode(data, cv2.IMREAD_COLOR)
+	except Exception:
+		return None
+
+
+def cv2_imwrite_unicode(path: str, img: np.ndarray) -> bool:
+	ext = Path(path).suffix.lower() or '.jpg'
+	ok, buf = cv2.imencode(ext, img)
+	if not ok:
+		return False
+	buf.tofile(path)
+	return True
+
+
 def crop_face_thumb(frame: np.ndarray, bbox: np.ndarray, out_path: Path) -> None:
 	h, w = frame.shape[:2]
 	x1, y1, x2, y2 = [float(v) for v in bbox]
@@ -46,7 +72,7 @@ def crop_face_thumb(frame: np.ndarray, bbox: np.ndarray, out_path: Path) -> None
 	if crop.size == 0:
 		crop = frame
 	thumb = cv2.resize(crop, (112, 112), interpolation=cv2.INTER_AREA)
-	cv2.imwrite(str(out_path), thumb)
+	cv2_imwrite_unicode(str(out_path), thumb)
 
 
 def scan_unique_faces(media_path: str, thumb_dir: Path, provider: str = 'cuda') -> List[Dict]:
@@ -65,7 +91,7 @@ def scan_unique_faces(media_path: str, thumb_dir: Path, provider: str = 'cuda') 
 	ext = Path(media_path).suffix.lower()
 	sampled_frames: List[tuple] = []
 	if ext in {'.jpg', '.jpeg', '.png', '.webp', '.bmp'}:
-		img = cv2.imread(media_path)
+		img = cv2_imread_unicode(media_path)
 		if img is not None:
 			sampled_frames.append((0, img))
 	else:

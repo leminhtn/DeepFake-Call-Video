@@ -21,6 +21,7 @@ def bootstrap_offline_environment() -> None:
 		os.environ.pop(var, None)
 	os.environ['PYTHONNOUSERSITE'] = '1'
 	os.environ['PYTHONUTF8'] = '1'
+	os.environ['PYTHONUNBUFFERED'] = '1'
 
 	path_entries: List[str] = []
 
@@ -387,12 +388,22 @@ def cv_frame_to_pixmap(frame_bgr, max_w: int, max_h: int) -> QPixmap:
 	)
 
 
+def cv2_imread_unicode(path: str):
+	try:
+		data = np.fromfile(path, dtype=np.uint8)
+		if data.size == 0:
+			return None
+		return cv2.imdecode(data, cv2.IMREAD_COLOR)
+	except Exception:
+		return None
+
+
 def load_media_thumbnail(path: str, max_w: int, max_h: int) -> Optional[QPixmap]:
 	if not path or not os.path.isfile(path):
 		return None
 	ext = Path(path).suffix.lower()
 	if ext in {'.jpg', '.jpeg', '.png', '.webp', '.bmp'}:
-		img = cv2.imread(path)
+		img = cv2_imread_unicode(path)
 		if img is not None:
 			return cv_frame_to_pixmap(img, max_w, max_h)
 	else:
@@ -556,7 +567,7 @@ class PreviewFrameWorker(QThread):
 		try:
 			ext = Path(self.target_path).suffix.lower()
 			if ext in {'.jpg', '.jpeg', '.png', '.webp', '.bmp'}:
-				frame = cv2.imread(self.target_path)
+				frame = cv2_imread_unicode(self.target_path)
 			else:
 				cap = cv2.VideoCapture(self.target_path)
 				total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
@@ -823,6 +834,9 @@ class FaceFusionDesktopApp(QMainWindow):
 		self._multi_face_cur_out: str = ''
 		self._multi_face_thumb_dir: str = ''
 		self.transcribe_process: Optional[QProcess] = None
+		self._detect_cover_proc: Optional[QProcess] = None
+		self._audio_out_buf: str = ''
+		self._sub_out_buf: str = ''
 		self.preview_worker: Optional[PreviewFrameWorker] = None
 		self.webcam_worker: Optional[WebcamWorker] = None
 
@@ -1800,11 +1814,34 @@ class FaceFusionDesktopApp(QMainWindow):
 	def _needs_subtitle_step(self) -> bool:
 		return self.chk_add_subtitle.isChecked() or self.combo_cover_mode.currentData() != 'none'
 
+	@staticmethod
+	def _kill_process_tree(proc: Optional[QProcess]) -> None:
+		if proc is None:
+			return
+		try:
+			if proc.state() == QProcess.ProcessState.NotRunning:
+				return
+			pid = int(proc.processId() or 0)
+			if sys.platform.startswith('win') and pid > 0:
+				subprocess.run(
+					['taskkill', '/F', '/T', '/PID', str(pid)],
+					stdout=subprocess.DEVNULL,
+					stderr=subprocess.DEVNULL,
+					timeout=4,
+					creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+				)
+			if proc.state() != QProcess.ProcessState.NotRunning:
+				proc.kill()
+				proc.waitForFinished(1500)
+		except Exception:
+			pass
+
 	def _auto_detect_cover_regions(self) -> None:
 		if not self.target_path or not os.path.isfile(self.target_path):
 			QMessageBox.warning(self, 'Chưa có Ảnh / Video đích', 'Vui lòng chọn Ảnh hoặc Video đích ở mục 2 trước khi quét.')
 			return
 
+		self._kill_process_tree(self._detect_cover_proc)
 		self.btn_auto_detect_cover.setEnabled(False)
 		self.btn_auto_detect_cover.setText('Đang quét...')
 		fd, json_out = tempfile.mkstemp(prefix='df_det_', suffix='.json')
@@ -1863,7 +1900,7 @@ class FaceFusionDesktopApp(QMainWindow):
 				QMessageBox.warning(self, 'Lỗi đọc video', 'Không trích xuất được khung hình từ video đích.')
 				return
 		else:
-			frame = cv2.imread(self.target_path)
+			frame = cv2_imread_unicode(self.target_path)
 			if frame is None:
 				QMessageBox.warning(self, 'Lỗi đọc ảnh', 'Không đọc được ảnh đích.')
 				return
@@ -1911,15 +1948,26 @@ class FaceFusionDesktopApp(QMainWindow):
 
 		canvas.regions_changed.connect(lambda boxes: btn_ok.setText(f'Áp dụng ({len(boxes)} vùng)'))
 
+		active_dproc: List[Optional[QProcess]] = [None]
+		dlg_closed = [False]
+
 		def _run_dlg_detect() -> None:
+			self._kill_process_tree(active_dproc[0])
 			btn_auto_det.setEnabled(False)
 			btn_auto_det.setText('Đang quét...')
 			fd, j_out = tempfile.mkstemp(prefix='df_detdlg_', suffix='.json')
 			os.close(fd)
 			dproc = QProcess(dlg)
 			dproc.setWorkingDirectory(str(BASE_DIR))
+			active_dproc[0] = dproc
 
 			def _det_done(code: int, _st) -> None:
+				if dlg_closed[0]:
+					try:
+						os.remove(j_out)
+					except OSError:
+						pass
+					return
 				btn_auto_det.setEnabled(True)
 				btn_auto_det.setText('Tự động quét chữ & logo')
 				if code == 0 and os.path.isfile(j_out):
@@ -1945,6 +1993,11 @@ class FaceFusionDesktopApp(QMainWindow):
 				[str(BASE_DIR / 'subtitle_processor.py'), '--action', 'detect-regions', '--input', self.target_path, '--output', j_out],
 			)
 
+		def _on_dlg_closed(_res: int) -> None:
+			dlg_closed[0] = True
+			self._kill_process_tree(active_dproc[0])
+
+		dlg.finished.connect(_on_dlg_closed)
 		btn_auto_det.clicked.connect(_run_dlg_detect)
 
 		btn_row.addWidget(btn_auto_det)
@@ -1974,6 +2027,7 @@ class FaceFusionDesktopApp(QMainWindow):
 
 		btn_ok.clicked.connect(_accept)
 		dlg.exec()
+		dlg.deleteLater()
 
 	def _start_media_job(self) -> None:
 		if not self.target_path or not os.path.isfile(self.target_path):
@@ -2017,6 +2071,11 @@ class FaceFusionDesktopApp(QMainWindow):
 		if do_sub and not self._needs_subtitle_step():
 			QMessageBox.information(self, 'Chưa cấu hình phụ đề / che chữ', 'Bạn đang tích bước "3. Phụ đề / Che chữ" — vui lòng tích "Phụ đề khớp tiếng" hoặc chọn kiểu "Che phụ đề gốc".')
 			return
+
+		# Ensure no leftover background helper processes steal CPU during media job
+		self._stop_voice_preview()
+		self._kill_process_tree(self.transcribe_process)
+		self._kill_process_tree(self._detect_cover_proc)
 
 		self.output_path = out_path
 		self._step_queue = []
@@ -2201,7 +2260,11 @@ class FaceFusionDesktopApp(QMainWindow):
 				row_widgets.append({'item': it, 'edit': txt_src})
 			list_lay.addStretch()
 
+		active_sproc: List[Optional[QProcess]] = [None]
+		mf_closed = [False]
+
 		def _run_scan() -> None:
+			self._kill_process_tree(active_sproc[0])
 			btn_rescan.setEnabled(False)
 			btn_save.setEnabled(False)
 			status_lbl.setText('Đang dùng AI quét tất cả các khuôn mặt trong ảnh / video đích...')
@@ -2215,8 +2278,15 @@ class FaceFusionDesktopApp(QMainWindow):
 			sproc = QProcess(dlg)
 			sproc.setWorkingDirectory(str(BASE_DIR))
 			sproc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+			active_sproc[0] = sproc
 
 			def _scan_done(code: int, _st) -> None:
+				if mf_closed[0]:
+					try:
+						os.remove(j_out)
+					except OSError:
+						pass
+					return
 				btn_rescan.setEnabled(True)
 				btn_save.setEnabled(True)
 				if code == 0 and os.path.isfile(j_out):
@@ -2249,6 +2319,11 @@ class FaceFusionDesktopApp(QMainWindow):
 				],
 			)
 
+		def _on_mf_closed(_res: int) -> None:
+			mf_closed[0] = True
+			self._kill_process_tree(active_sproc[0])
+
+		dlg.finished.connect(_on_mf_closed)
 		btn_rescan.clicked.connect(_run_scan)
 		btn_cancel.clicked.connect(dlg.reject)
 
@@ -2282,6 +2357,7 @@ class FaceFusionDesktopApp(QMainWindow):
 		btn_save.clicked.connect(_save_and_close)
 		QTimer.singleShot(120, _run_scan)
 		dlg.exec()
+		dlg.deleteLater()
 
 	def _launch_face_swap_process(self, face_target_out: str) -> None:
 		self._multi_face_prev_temp = ''
@@ -2405,19 +2481,18 @@ class FaceFusionDesktopApp(QMainWindow):
 		self._step_queue.clear()
 		self._multi_face_queue.clear()
 		if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
-			self.process.kill()
-			self.process.waitForFinished(1500)
+			self._kill_process_tree(self.process)
 			self.log_box.appendPlainText('Đã dừng tác vụ theo yêu cầu người dùng.')
 		if self.audio_process and self.audio_process.state() != QProcess.ProcessState.NotRunning:
-			self.audio_process.kill()
-			self.audio_process.waitForFinished(1500)
+			self._kill_process_tree(self.audio_process)
 			self._cleanup_temp_audio()
 			self.log_box.appendPlainText('Đã dừng tác vụ xử lý giọng nói.')
 		if self.subtitle_process and self.subtitle_process.state() != QProcess.ProcessState.NotRunning:
-			self.subtitle_process.kill()
-			self.subtitle_process.waitForFinished(1500)
+			self._kill_process_tree(self.subtitle_process)
 			self._cleanup_temp_subtitle()
 			self.log_box.appendPlainText('Đã dừng tác vụ phụ đề / che chữ gốc.')
+		self._kill_process_tree(self.transcribe_process)
+		self._kill_process_tree(self._detect_cover_proc)
 
 	def _on_voice_mode_changed(self) -> None:
 		mode = self.combo_voice_mode.currentData()
@@ -2495,6 +2570,10 @@ class FaceFusionDesktopApp(QMainWindow):
 		editor.setPlainText(initial_script)
 		vlay.addWidget(editor, 1)
 
+		status_lbl = QLabel('')
+		status_lbl.setProperty('class', 'Muted')
+		vlay.addWidget(status_lbl)
+
 		btn_row = QHBoxLayout()
 		btn_auto = QPushButton('Tự động chép lời từ Video')
 		btn_auto.setProperty('class', 'SecondaryBtn')
@@ -2508,15 +2587,49 @@ class FaceFusionDesktopApp(QMainWindow):
 		btn_row.addWidget(btn_save)
 		vlay.addLayout(btn_row)
 
+		dlg_closed = [False]
+		cur_json_out = ['']
+
 		def _run_transcribe() -> None:
+			self._kill_process_tree(self.transcribe_process)
 			btn_auto.setEnabled(False)
 			btn_auto.setText('Đang nhận diện lời...')
+			status_lbl.setText('Đang trích xuất âm thanh & nạp mô hình nhận diện...')
 			fd, json_out = tempfile.mkstemp(prefix='df_stt_', suffix='.json')
 			os.close(fd)
+			cur_json_out[0] = json_out
 			proc = QProcess(dlg)
 			proc.setWorkingDirectory(str(BASE_DIR))
+			proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+			out_buf = ['']
+
+			def _on_tr_out() -> None:
+				if dlg_closed[0]:
+					return
+				raw = bytes(proc.readAllStandardOutput()).decode('utf-8', errors='replace')
+				out_buf[0] += raw
+				lines = out_buf[0].splitlines(keepends=True)
+				if lines and not lines[-1].endswith(('\n', '\r')):
+					out_buf[0] = lines.pop()
+				else:
+					out_buf[0] = ''
+				for ln in lines:
+					clean = ln.strip()
+					if clean.startswith('PROGRESS:'):
+						m = re.match(r'^PROGRESS:\s*(\d+)\s*\|\s*(.+)$', clean)
+						if m:
+							pct_i = int(m.group(1))
+							msg_s = m.group(2).strip()
+							btn_auto.setText(f'Đang chép lời... {pct_i}%')
+							status_lbl.setText(f'{pct_i}% — {msg_s}')
 
 			def _done(code: int, _st) -> None:
+				if dlg_closed[0]:
+					try:
+						os.remove(json_out)
+					except OSError:
+						pass
+					return
 				btn_auto.setEnabled(True)
 				btn_auto.setText('Tự động chép lời từ Video')
 				if code == 0 and os.path.isfile(json_out):
@@ -2524,15 +2637,19 @@ class FaceFusionDesktopApp(QMainWindow):
 						items = json.loads(Path(json_out).read_text(encoding='utf-8'))
 						lines = [f"[{it['start']:.2f} - {it['end']:.2f}] {it['text']}" for it in items]
 						editor.setPlainText('\n'.join(lines))
+						status_lbl.setText(f'Đã nhận diện xong {len(items)} câu thoại.')
 					except Exception as exc:
+						status_lbl.setText(f'Lỗi đọc dữ liệu: {exc}')
 						QMessageBox.warning(dlg, 'Lỗi đọc dữ liệu', str(exc))
 				else:
+					status_lbl.setText('Không tách được lời nói tiếng Việt từ video này.')
 					QMessageBox.warning(dlg, 'Không nhận diện được', 'Không tách được lời nói tiếng Việt từ video này.')
 				try:
 					os.remove(json_out)
 				except OSError:
 					pass
 
+			proc.readyReadStandardOutput.connect(_on_tr_out)
 			proc.finished.connect(_done)
 			proc.start(
 				sys.executable,
@@ -2540,6 +2657,16 @@ class FaceFusionDesktopApp(QMainWindow):
 			)
 			self.transcribe_process = proc
 
+		def _on_script_dlg_closed(_res: int) -> None:
+			dlg_closed[0] = True
+			self._kill_process_tree(self.transcribe_process)
+			if cur_json_out[0] and os.path.isfile(cur_json_out[0]):
+				try:
+					os.remove(cur_json_out[0])
+				except OSError:
+					pass
+
+		dlg.finished.connect(_on_script_dlg_closed)
 		btn_auto.clicked.connect(_run_transcribe)
 		btn_cancel.clicked.connect(dlg.reject)
 
@@ -2558,6 +2685,7 @@ class FaceFusionDesktopApp(QMainWindow):
 		if not initial_script.strip():
 			QTimer.singleShot(150, _run_transcribe)
 		dlg.exec()
+		dlg.deleteLater()
 
 	def _pick_replace_audio(self) -> None:
 		path, _ = QFileDialog.getOpenFileName(
@@ -2635,8 +2763,7 @@ class FaceFusionDesktopApp(QMainWindow):
 		except Exception:
 			pass
 		if self.voice_preview_process and self.voice_preview_process.state() != QProcess.ProcessState.NotRunning:
-			self.voice_preview_process.kill()
-			self.voice_preview_process.waitForFinished(1000)
+			self._kill_process_tree(self.voice_preview_process)
 		if self._voice_preview_wav and os.path.isfile(self._voice_preview_wav):
 			try:
 				os.remove(self._voice_preview_wav)
@@ -2827,20 +2954,41 @@ class FaceFusionDesktopApp(QMainWindow):
 		self.audio_process = QProcess(self)
 		self.audio_process.setWorkingDirectory(str(BASE_DIR))
 		self.audio_process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+		self._audio_out_buf = ''
 		if self._is_ai_voice_mode(mode):
 			self.audio_process.readyReadStandardOutput.connect(self._on_ai_voice_output)
 		self.audio_process.finished.connect(self._on_audio_process_finished)
 		self.audio_process.start(run_prog, cmd_args)
 		return True
 
+	def _consume_progress_output(self, raw: str, buf_attr: str) -> None:
+		buf = getattr(self, buf_attr, '') + raw
+		lines = buf.splitlines(keepends=True)
+		if lines and not lines[-1].endswith(('\n', '\r')):
+			setattr(self, buf_attr, lines.pop())
+		else:
+			setattr(self, buf_attr, '')
+		for line in lines:
+			clean = line.strip()
+			if not clean:
+				continue
+			m = re.match(r'^PROGRESS:\s*(\d+)\s*\|\s*(.+)$', clean)
+			if m:
+				pct = max(0, min(100, int(m.group(1))))
+				stage_txt = m.group(2).strip()
+				if self.progress_bar.maximum() == 0:
+					self.progress_bar.setRange(0, 100)
+				self.progress_bar.setValue(pct)
+				self.lbl_progress_stage.setText(stage_txt)
+				self.lbl_progress_pct.setText(f'{pct}%')
+			else:
+				self.log_box.appendPlainText(clean)
+
 	def _on_ai_voice_output(self) -> None:
 		if not self.audio_process:
 			return
 		raw = bytes(self.audio_process.readAllStandardOutput()).decode('utf-8', errors='replace')
-		for line in raw.splitlines():
-			clean = line.strip()
-			if clean:
-				self.log_box.appendPlainText(clean)
+		self._consume_progress_output(raw, '_audio_out_buf')
 
 	def _cleanup_temp_subtitle(self) -> None:
 		self._cleanup_temp_script()
@@ -2899,6 +3047,7 @@ class FaceFusionDesktopApp(QMainWindow):
 		self.subtitle_process = QProcess(self)
 		self.subtitle_process.setWorkingDirectory(str(BASE_DIR))
 		self.subtitle_process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+		self._sub_out_buf = ''
 		self.subtitle_process.readyReadStandardOutput.connect(self._on_subtitle_output)
 		self.subtitle_process.finished.connect(self._on_subtitle_process_finished)
 		self.subtitle_process.start(sys.executable, cmd_args)
@@ -2908,10 +3057,7 @@ class FaceFusionDesktopApp(QMainWindow):
 		if not self.subtitle_process:
 			return
 		raw = bytes(self.subtitle_process.readAllStandardOutput()).decode('utf-8', errors='replace')
-		for line in raw.splitlines():
-			clean = line.strip()
-			if clean:
-				self.log_box.appendPlainText(clean)
+		self._consume_progress_output(raw, '_sub_out_buf')
 
 	def _on_subtitle_process_finished(self, exit_code: int, _exit_status) -> None:
 		self._cleanup_temp_script()

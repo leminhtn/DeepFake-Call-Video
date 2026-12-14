@@ -6,8 +6,16 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import List, Optional, Tuple
+
+for _stream in (sys.stdout, sys.stderr):
+	if _stream is not None and hasattr(_stream, 'reconfigure'):
+		try:
+			_stream.reconfigure(encoding='utf-8', errors='replace')
+		except Exception:
+			pass
 
 import cv2
 import numpy as np
@@ -17,6 +25,25 @@ if str(BASE_DIR) not in sys.path:
 	sys.path.insert(0, str(BASE_DIR))
 
 import ai_voice_dubber as dubber
+
+
+def cv2_imread_unicode(path: str) -> Optional[np.ndarray]:
+	try:
+		data = np.fromfile(path, dtype=np.uint8)
+		if data.size == 0:
+			return None
+		return cv2.imdecode(data, cv2.IMREAD_COLOR)
+	except Exception:
+		return None
+
+
+def cv2_imwrite_unicode(path: str, img: np.ndarray) -> bool:
+	ext = Path(path).suffix.lower() or '.png'
+	ok, buf = cv2.imencode(ext, img)
+	if not ok:
+		return False
+	buf.tofile(path)
+	return True
 
 
 def get_video_dimensions(video_path: str) -> Tuple[int, int]:
@@ -199,7 +226,7 @@ def process_image_cover(
 	cover_mode: str,
 	cover_boxes: List[Tuple[float, float, float, float]],
 ) -> int:
-	img = cv2.imread(input_image)
+	img = cv2_imread_unicode(input_image)
 	if img is None:
 		print(f'Không đọc được ảnh: {input_image}', file=sys.stderr)
 		return 1
@@ -221,7 +248,9 @@ def process_image_cover(
 			for cx, cy, cw, ch in clamped:
 				cv2.rectangle(overlay, (cx, cy), (cx + cw, cy + ch), (0, 0, 0), -1)
 			img = cv2.addWeighted(overlay, 0.82, img, 0.18, 0)
-	cv2.imwrite(output_image, img)
+	if not cv2_imwrite_unicode(output_image, img):
+		print(f'Không ghi được ảnh kết quả: {output_image}', file=sys.stderr)
+		return 1
 	return 0
 
 
@@ -247,12 +276,13 @@ def process_subtitles_and_cover(
 	total_dur = dubber.get_media_duration(input_video)
 	phrases: List[Tuple[float, float, str]] = []
 
+	encode_p_start = 5
 	if add_subtitle:
 		custom_text = ''
 		if script_file and os.path.isfile(script_file):
-			custom_text = Path(script_file).read_text(encoding='utf-8', errors='replace').strip()
+			custom_text = Path(script_file).read_text(encoding='utf-8-sig', errors='replace').strip()
 		elif save_transcript and os.path.isfile(save_transcript):
-			custom_text = Path(save_transcript).read_text(encoding='utf-8', errors='replace').strip()
+			custom_text = Path(save_transcript).read_text(encoding='utf-8-sig', errors='replace').strip()
 			if custom_text:
 				print(f'Tái sử dụng lời thoại đã lưu cho phụ đề: {save_transcript}', flush=True)
 
@@ -260,7 +290,8 @@ def process_subtitles_and_cover(
 			phrases = dubber.parse_custom_script(custom_text, total_dur, fallback_media=input_video)
 		else:
 			print('Đang nhận diện lời nói tiếng Việt để tạo phụ đề khớp tiếng...', flush=True)
-			phrases = dubber.transcribe_phrases(input_video)
+			phrases = dubber.transcribe_phrases(input_video, progress_range=(0, 45))
+			encode_p_start = 45
 			if phrases and save_transcript:
 				try:
 					Path(save_transcript).write_text(dubber.format_phrases_text(phrases), encoding='utf-8')
@@ -334,23 +365,70 @@ def process_subtitles_and_cover(
 			'-c:v',
 			'libx264',
 			'-preset',
-			'fast',
+			'veryfast',
 			'-crf',
-			'19',
+			'20',
 			'-pix_fmt',
 			'yuv420p',
 			'-c:a',
 			'copy',
 			'-movflags',
 			'+faststart',
+			'-progress',
+			'pipe:1',
+			'-nostats',
 			output_video,
 		])
 
 		print('Đang xuất video kèm phụ đề / che phụ đề gốc...', flush=True)
-		proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-		if proc.returncode != 0:
-			print(proc.stderr[-500:], file=sys.stderr)
-			return proc.returncode
+		dubber.emit_progress(encode_p_start, f'Đang xuất video phụ đề / che chữ (00:00 / {dubber.fmt_mmss(total_dur)})...')
+		proc = subprocess.Popen(
+			cmd,
+			stdout=subprocess.PIPE,
+			stderr=subprocess.PIPE,
+			text=True,
+			encoding='utf-8',
+			errors='replace',
+			creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+		)
+		stderr_chunks: List[str] = []
+
+		def _drain_stderr() -> None:
+			if proc.stderr is None:
+				return
+			for err_ln in proc.stderr:
+				stderr_chunks.append(err_ln)
+				if len(stderr_chunks) > 200:
+					stderr_chunks.pop(0)
+
+		err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+		err_thread.start()
+
+		last_pct = encode_p_start
+		if proc.stdout is not None:
+			for ln in proc.stdout:
+				ln = ln.strip()
+				if ln.startswith('out_time_us='):
+					val_str = ln.split('=', 1)[1].strip()
+					if val_str.isdigit():
+						cur_sec = int(val_str) / 1_000_000.0
+						frac = min(1.0, max(0.0, cur_sec / max(total_dur, 0.5)))
+						pct = encode_p_start + int((99 - encode_p_start) * frac)
+						if pct > last_pct:
+							last_pct = pct
+							dubber.emit_progress(
+								pct,
+								f'Đang xuất video phụ đề / che chữ ({dubber.fmt_mmss(cur_sec)} / {dubber.fmt_mmss(total_dur)})...',
+							)
+				elif ln == 'progress=end':
+					dubber.emit_progress(100, 'Hoàn tất xuất video phụ đề / che chữ!')
+
+		rc = proc.wait()
+		err_thread.join(timeout=2.0)
+		if rc != 0:
+			err_text = ''.join(stderr_chunks)
+			print(err_text[-500:], file=sys.stderr)
+			return rc
 	return 0
 
 
@@ -396,7 +474,7 @@ def auto_detect_text_and_logos(media_path: str) -> List[Tuple[float, float, floa
 	ext = Path(media_path).suffix.lower()
 	frames: List[np.ndarray] = []
 	if ext in {'.jpg', '.jpeg', '.png', '.webp', '.bmp'}:
-		img = cv2.imread(media_path)
+		img = cv2_imread_unicode(media_path)
 		if img is not None:
 			frames.append(img)
 	else:
