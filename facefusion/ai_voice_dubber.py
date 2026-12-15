@@ -123,20 +123,154 @@ def load_whisper_model() -> faster_whisper.WhisperModel:
 		return faster_whisper.WhisperModel(str(model_dir), device='cpu', compute_type='int8')
 
 
-def transcribe_phrases(media_path: str, max_duration: Optional[float] = None) -> List[Tuple[float, float, str]]:
+def translate_text(text: str, target_lang: str, source_lang: str = 'auto') -> str:
+	if not text or not text.strip() or not target_lang or target_lang == 'none':
+		return text
+	import requests
+
+	sl = 'auto' if not source_lang or source_lang == 'auto' else source_lang
+	url = 'https://translate.googleapis.com/translate_a/single'
+	params = {
+		'client': 'gtx',
+		'sl': sl,
+		'tl': target_lang,
+		'dt': 't',
+		'q': text,
+	}
+	for attempt in range(3):
+		try:
+			resp = requests.get(url, params=params, timeout=12)
+			if resp.status_code == 200:
+				data = resp.json()
+				if isinstance(data, list) and data and isinstance(data[0], list):
+					translated = ''.join(seg[0] for seg in data[0] if isinstance(seg, list) and seg and seg[0])
+					if translated.strip():
+						return translated.strip()
+		except Exception:
+			pass
+	return text
+
+
+def translate_phrases(
+	phrases: List[Tuple[float, float, str]],
+	target_lang: str,
+	source_lang: str = 'auto',
+) -> List[Tuple[float, float, str]]:
+	if not phrases or not target_lang or target_lang == 'none':
+		return phrases
+	if source_lang and source_lang != 'auto' and source_lang == target_lang:
+		return phrases
+
+	print(f'Đang dịch {len(phrases)} câu sang ngôn ngữ "{target_lang}"...', flush=True)
+	result: List[Tuple[float, float, str]] = []
+	for st, en, tx in phrases:
+		tr = translate_text(tx, target_lang=target_lang, source_lang=source_lang)
+		result.append((st, en, tr))
+	return result
+
+
+GOOGLE_STT_LANG_MAP = {
+	'km': 'km-KH',
+	'lo': 'lo-LA',
+	'my': 'my-MM',
+	'th': 'th-TH',
+	'vi': 'vi-VN',
+	'zh': 'zh-CN',
+	'en': 'en-US',
+	'ja': 'ja-JP',
+	'ko': 'ko-KR',
+	'fr': 'fr-FR',
+}
+
+
+def transcribe_with_vad_google_stt(
+	audio_16k: np.ndarray,
+	lang_code: str,
+) -> List[Tuple[float, float, str]]:
+	import speech_recognition as sr
+	from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+	google_lang = GOOGLE_STT_LANG_MAP.get(lang_code, 'km-KH')
+	print(f'Dùng bộ nhận diện chuyên dụng Google STT ({google_lang}) cho ngôn ngữ "{lang_code}"...', flush=True)
+
+	vad_opts = VadOptions(min_silence_duration_ms=300, min_speech_duration_ms=250)
+	raw_ts = get_speech_timestamps(audio_16k, vad_options=vad_opts, sampling_rate=16000)
+	if not raw_ts:
+		total_s = audio_16k.size / 16000.0
+		raw_ts = [{'start': 0, 'end': audio_16k.size}] if total_s > 0.2 else []
+
+	# Merge very close segments and cap each chunk at ~9s for optimal Google STT accuracy
+	chunks: List[Tuple[int, int]] = []
+	for seg in raw_ts:
+		s_i, e_i = int(seg['start']), int(seg['end'])
+		if chunks and (s_i - chunks[-1][1]) < int(0.32 * 16000) and (e_i - chunks[-1][0]) <= int(8.5 * 16000):
+			chunks[-1] = (chunks[-1][0], e_i)
+		else:
+			max_len = int(9.0 * 16000)
+			cur = s_i
+			while cur < e_i:
+				nxt = min(e_i, cur + max_len)
+				chunks.append((cur, nxt))
+				cur = nxt
+
+	recognizer = sr.Recognizer()
+	phrases: List[Tuple[float, float, str]] = []
+	for s_i, e_i in chunks:
+		seg_audio = audio_16k[s_i:e_i]
+		if seg_audio.size < 3200:
+			continue
+		pcm16 = (np.clip(seg_audio, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+		ad = sr.AudioData(pcm16, 16000, 2)
+		try:
+			text = recognizer.recognize_google(ad, language=google_lang)
+			text = (text or '').strip()
+			if text:
+				phrases.append((s_i / 16000.0, e_i / 16000.0, text))
+		except Exception:
+			pass
+	return phrases
+
+
+def transcribe_phrases(
+	media_path: str,
+	max_duration: Optional[float] = None,
+	source_lang: str = 'auto',
+	translate_to: str = 'none',
+) -> List[Tuple[float, float, str]]:
 	audio_16k = extract_pcm_16k(media_path, max_duration=max_duration)
 	if audio_16k.size < 1600:
 		return []
+
+	# Khmer, Lao, Myanmar: whisper-small hallucinates/repeats heavily -> use Silero VAD + Google STT directly
+	if source_lang in ('km', 'lo', 'my'):
+		phrases = transcribe_with_vad_google_stt(audio_16k, source_lang)
+		if translate_to and translate_to != 'none' and source_lang != translate_to:
+			phrases = translate_phrases(phrases, target_lang=translate_to, source_lang=source_lang)
+		return phrases
+
 	model = load_whisper_model()
-	segments, _ = model.transcribe(
+	lang_arg = None if (not source_lang or source_lang == 'auto') else source_lang
+	segments, info = model.transcribe(
 		audio_16k,
-		language='vi',
+		language=lang_arg,
 		beam_size=5,
 		word_timestamps=True,
+		condition_on_previous_text=False,
 		vad_filter=True,
 		vad_parameters={'min_silence_duration_ms': 250},
 	)
+	detected_lang = getattr(info, 'language', None) or source_lang
+	print(f'Ngôn ngữ phát hiện trong video: {detected_lang}', flush=True)
 
+	# If auto-detected Khmer/Lao/Myanmar, switch immediately to Google STT for accurate transcription
+	if detected_lang in ('km', 'lo', 'my'):
+		del model
+		phrases = transcribe_with_vad_google_stt(audio_16k, detected_lang)
+		if translate_to and translate_to != 'none' and detected_lang != translate_to:
+			phrases = translate_phrases(phrases, target_lang=translate_to, source_lang=detected_lang)
+		return phrases
+
+	cjk_punct = (',', '.', '!', '?', ';', ':', '，', '。', '！', '？', '；', '、')
 	words = [w for seg in segments for w in (seg.words or []) if w.word and w.word.strip()]
 	phrases: List[Tuple[float, float, str]] = []
 	if words:
@@ -144,25 +278,27 @@ def transcribe_phrases(media_path: str, max_duration: Optional[float] = None) ->
 		for w in words:
 			if cur:
 				gap = w.start - cur[-1].end
-				prev_punct = cur[-1].word.strip().endswith((',', '.', '!', '?', ';', ':'))
+				prev_punct = cur[-1].word.strip().endswith(cjk_punct)
 				cur_len = w.end - cur[0].start
 				if (gap >= 0.38 and cur_len >= 1.1) or gap >= 0.65 or (prev_punct and cur_len >= 2.2) or cur_len >= 5.2:
 					text = ''.join(x.word for x in cur).strip()
-					if text and re.search(r'[\wÀ-ỹ]', text):
+					if text and re.search(r'[\wÀ-ỹ\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]', text):
 						phrases.append((max(0.0, float(cur[0].start)), float(cur[-1].end), text))
 					cur = []
 			cur.append(w)
 		if cur:
 			text = ''.join(x.word for x in cur).strip()
-			if text and re.search(r'[\wÀ-ỹ]', text):
+			if text and re.search(r'[\wÀ-ỹ\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]', text):
 				phrases.append((max(0.0, float(cur[0].start)), float(cur[-1].end), text))
 	else:
 		for seg in segments:
 			text = seg.text.strip()
-			if text and re.search(r'[\wÀ-ỹ]', text):
+			if text and re.search(r'[\wÀ-ỹ\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]', text):
 				phrases.append((max(0.0, float(seg.start)), float(seg.end), text))
 
 	del model
+	if translate_to and translate_to != 'none' and detected_lang != translate_to:
+		phrases = translate_phrases(phrases, target_lang=translate_to, source_lang=detected_lang or 'auto')
 	return phrases
 
 
@@ -406,6 +542,8 @@ def build_synced_voice_wav(
 	save_transcript: Optional[str] = None,
 	vieneu_voice: Optional[str] = None,
 	ref_audio: Optional[str] = None,
+	source_lang: str = 'auto',
+	translate_to: str = 'none',
 ) -> int:
 	full_dur = get_media_duration(media_path)
 	total_dur = min(full_dur, max_duration) if (max_duration and max_duration > 0) else full_dur
@@ -423,7 +561,12 @@ def build_synced_voice_wav(
 		phrases = [(st, en, tx) for (st, en, tx) in phrases if st < total_dur]
 	else:
 		print('Đang nhận diện lời nói và nhịp thời gian từ video gốc...', flush=True)
-		phrases = transcribe_phrases(media_path, max_duration=total_dur)
+		phrases = transcribe_phrases(
+			media_path,
+			max_duration=total_dur,
+			source_lang=source_lang,
+			translate_to=translate_to,
+		)
 		if phrases and save_transcript and max_duration is None:
 			try:
 				Path(save_transcript).write_text(format_phrases_text(phrases), encoding='utf-8')
@@ -492,8 +635,8 @@ def build_synced_voice_wav(
 
 def main() -> int:
 	parser = argparse.ArgumentParser()
-	parser.add_argument('--action', choices=['transcribe', 'preview', 'mux'], required=True)
-	parser.add_argument('--input', required=True)
+	parser.add_argument('--action', choices=['transcribe', 'translate-script', 'preview', 'mux'], required=True)
+	parser.add_argument('--input', default='')
 	parser.add_argument('--output', default='')
 	parser.add_argument('--voice', default='ai_vi_hoaimy')
 	parser.add_argument('--pitch', type=int, default=0)
@@ -503,11 +646,41 @@ def main() -> int:
 	parser.add_argument('--save-voice-wav', default='')
 	parser.add_argument('--vieneu-voice', default='')
 	parser.add_argument('--ref-audio', default='')
+	parser.add_argument('--source-lang', default='auto')
+	parser.add_argument('--translate-to', default='none')
 	args = parser.parse_args()
+
+	if args.action == 'translate-script':
+		raw_txt = Path(args.script_file).read_text(encoding='utf-8-sig', errors='replace') if args.script_file and os.path.isfile(args.script_file) else ''
+		out_lines: List[str] = []
+		timed_re = re.compile(r'^(\[?\s*\d+(?:\.\d+)?\s*(?:s)?\s*[-–>to]+\s*\d+(?:\.\d+)?\s*(?:s)?\s*\]?\s*[:\-]?\s*)(.+)$')
+		for ln in raw_txt.splitlines():
+			s = ln.strip()
+			if not s:
+				continue
+			m = timed_re.match(s)
+			if m:
+				prefix, body = m.group(1), m.group(2).strip()
+				tr = translate_text(body, target_lang=args.translate_to, source_lang=args.source_lang)
+				out_lines.append(f'{prefix}{tr}')
+			else:
+				tr = translate_text(s, target_lang=args.translate_to, source_lang=args.source_lang)
+				out_lines.append(tr)
+		res_txt = '\n'.join(out_lines)
+		if args.output:
+			Path(args.output).write_text(res_txt, encoding='utf-8')
+		else:
+			print(res_txt)
+		return 0
 
 	if args.action == 'transcribe':
 		dur = args.duration if args.duration > 0 else None
-		phrases = transcribe_phrases(args.input, max_duration=dur)
+		phrases = transcribe_phrases(
+			args.input,
+			max_duration=dur,
+			source_lang=args.source_lang,
+			translate_to=args.translate_to,
+		)
 		if args.save_transcript and phrases:
 			try:
 				Path(args.save_transcript).write_text(format_phrases_text(phrases), encoding='utf-8')
@@ -532,6 +705,8 @@ def main() -> int:
 			save_transcript=None,
 			vieneu_voice=args.vieneu_voice or None,
 			ref_audio=args.ref_audio or None,
+			source_lang=args.source_lang,
+			translate_to=args.translate_to,
 		)
 
 	if args.action == 'mux':
@@ -547,6 +722,8 @@ def main() -> int:
 				save_transcript=args.save_transcript or None,
 				vieneu_voice=args.vieneu_voice or None,
 				ref_audio=args.ref_audio or None,
+				source_lang=args.source_lang,
+				translate_to=args.translate_to,
 			)
 			if rc != 0:
 				return rc
