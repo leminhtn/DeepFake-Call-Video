@@ -83,7 +83,7 @@ from PySide6.QtWidgets import (
 
 
 FLUENT_DARK_QSS = """
-QMainWindow, QWidget#RootWidget {
+QMainWindow, QDialog, QWidget#RootWidget {
 	background-color: #0A0D14;
 	color: #F8FAFC;
 	font-family: "Segoe UI", sans-serif;
@@ -417,16 +417,19 @@ def load_media_thumbnail(path: str, max_w: int, max_h: int) -> Optional[QPixmap]
 
 class RegionSelectCanvas(QLabel):
 	regions_changed = Signal(list)
+	selection_changed = Signal(int)
 
 	def __init__(self, pixmap: QPixmap, initial_boxes: List[Tuple[float, float, float, float]]) -> None:
 		super().__init__()
 		self.setPixmap(pixmap)
 		self.setFixedSize(pixmap.size())
 		self.setCursor(Qt.CursorShape.CrossCursor)
+		self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 		self._dragging = False
 		self._start_pt = QPoint()
 		self._end_pt = QPoint()
 		self._boxes: List[Tuple[float, float, float, float]] = list(initial_boxes)
+		self._selected_idx: int = -1
 
 	def _box_to_rect(self, box: Tuple[float, float, float, float]) -> QRect:
 		w, h = max(1, self.width()), max(1, self.height())
@@ -436,6 +439,11 @@ class RegionSelectCanvas(QLabel):
 			int(round(box[2] * w)),
 			int(round(box[3] * h)),
 		)
+
+	@staticmethod
+	def _close_btn_rect(rect: QRect) -> QRect:
+		sz = 18
+		return QRect(max(rect.left(), rect.right() - sz), rect.top(), sz, sz)
 
 	def _rect_to_box(self, rect: QRect) -> Tuple[float, float, float, float]:
 		r = rect.normalized()
@@ -448,35 +456,71 @@ class RegionSelectCanvas(QLabel):
 
 	def add_norm_box(self, box: Tuple[float, float, float, float]) -> None:
 		self._boxes.append(box)
+		self._selected_idx = len(self._boxes) - 1
 		self.regions_changed.emit(list(self._boxes))
+		self.selection_changed.emit(self._selected_idx)
 		self.update()
+
+	def remove_selected_box(self) -> None:
+		if 0 <= self._selected_idx < len(self._boxes):
+			self._boxes.pop(self._selected_idx)
+			self._selected_idx = min(self._selected_idx, len(self._boxes) - 1)
+			self.regions_changed.emit(list(self._boxes))
+			self.selection_changed.emit(self._selected_idx)
+			self.update()
+		elif self._boxes:
+			self.remove_last_box()
 
 	def remove_last_box(self) -> None:
 		if self._boxes:
 			self._boxes.pop()
+			self._selected_idx = min(self._selected_idx, len(self._boxes) - 1)
 			self.regions_changed.emit(list(self._boxes))
+			self.selection_changed.emit(self._selected_idx)
 			self.update()
 
 	def clear_boxes(self) -> None:
 		self._boxes.clear()
+		self._selected_idx = -1
 		self.regions_changed.emit([])
+		self.selection_changed.emit(-1)
 		self.update()
 
 	def get_norm_boxes(self) -> List[Tuple[float, float, float, float]]:
 		return list(self._boxes)
 
+	def keyPressEvent(self, event) -> None:
+		if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+			self.remove_selected_box()
+			return
+		super().keyPressEvent(event)
+
 	def mousePressEvent(self, event) -> None:
+		self.setFocus()
+		pt = event.position().toPoint()
 		if event.button() == Qt.MouseButton.LeftButton:
+			# 1. Click on red '×' button of any box -> delete that box immediately
+			for idx in range(len(self._boxes) - 1, -1, -1):
+				r = self._box_to_rect(self._boxes[idx])
+				if self._close_btn_rect(r).contains(pt):
+					self._boxes.pop(idx)
+					self._selected_idx = min(self._selected_idx, len(self._boxes) - 1)
+					self.regions_changed.emit(list(self._boxes))
+					self.selection_changed.emit(self._selected_idx)
+					self.update()
+					return
+			# 2. Start drawing (or selecting if click without drag)
 			self._dragging = True
-			self._start_pt = event.position().toPoint()
-			self._end_pt = self._start_pt
+			self._start_pt = pt
+			self._end_pt = pt
 			self.update()
 		elif event.button() == Qt.MouseButton.RightButton:
-			pt = event.position().toPoint()
 			for idx in range(len(self._boxes) - 1, -1, -1):
 				if self._box_to_rect(self._boxes[idx]).contains(pt):
 					self._boxes.pop(idx)
+					self._selected_idx = min(self._selected_idx, len(self._boxes) - 1)
 					self.regions_changed.emit(list(self._boxes))
+					self.selection_changed.emit(self._selected_idx)
 					self.update()
 					break
 
@@ -494,20 +538,43 @@ class RegionSelectCanvas(QLabel):
 			rect = QRect(self._start_pt, self._end_pt).normalized()
 			if rect.width() >= 8 and rect.height() >= 8:
 				self._boxes.append(self._rect_to_box(rect))
+				self._selected_idx = len(self._boxes) - 1
 				self.regions_changed.emit(list(self._boxes))
+				self.selection_changed.emit(self._selected_idx)
+			else:
+				# Simple click without drag -> select the clicked region
+				pt = event.position().toPoint()
+				hit = -1
+				for idx in range(len(self._boxes) - 1, -1, -1):
+					if self._box_to_rect(self._boxes[idx]).contains(pt):
+						hit = idx
+						break
+				self._selected_idx = hit
+				self.selection_changed.emit(self._selected_idx)
 			self.update()
 
 	def paintEvent(self, event) -> None:
 		super().paintEvent(event)
 		painter = QPainter(self)
-		pen = QPen(QColor(0, 212, 255), 2, Qt.PenStyle.DashLine)
-		painter.setPen(pen)
 		painter.setFont(QFont('Segoe UI', 9, QFont.Weight.Bold))
-		for idx, box in enumerate(self._boxes, start=1):
+		for idx, box in enumerate(self._boxes):
 			r = self._box_to_rect(box)
-			painter.fillRect(r, QColor(0, 212, 255, 55))
+			is_sel = idx == self._selected_idx
+			if is_sel:
+				painter.fillRect(r, QColor(255, 107, 0, 70))
+				painter.setPen(QPen(QColor(255, 107, 0), 2, Qt.PenStyle.SolidLine))
+			else:
+				painter.fillRect(r, QColor(0, 212, 255, 50))
+				painter.setPen(QPen(QColor(0, 212, 255), 2, Qt.PenStyle.DashLine))
 			painter.drawRect(r)
-			painter.drawText(r.left() + 5, r.top() + 15, f'#{idx}')
+			painter.drawText(r.left() + 5, r.top() + 14, f'#{idx + 1}')
+
+			# Draw red '×' delete button at top-right corner of each box
+			xbtn = self._close_btn_rect(r)
+			painter.fillRect(xbtn, QColor(220, 38, 38, 225))
+			painter.setPen(QPen(QColor(255, 255, 255), 1))
+			painter.drawText(xbtn, Qt.AlignmentFlag.AlignCenter, '×')
+
 		if self._dragging:
 			cur_r = QRect(self._start_pt, self._end_pt).normalized()
 			if cur_r.width() > 4 and cur_r.height() > 4:
@@ -823,6 +890,8 @@ class FaceFusionDesktopApp(QMainWindow):
 		self._pending_sub_temp: str = ''
 		self._pending_script_temp: str = ''
 		self._custom_ai_script: str = ''
+		self._source_lang: str = 'auto'
+		self._translate_to: str = 'none'
 		self._cover_regions: List[Tuple[float, float, float, float]] = [(0.04, 0.78, 0.92, 0.18)]
 		self._step_queue: List[str] = []
 		self._current_stage_video: str = ''
@@ -1810,6 +1879,9 @@ class FaceFusionDesktopApp(QMainWindow):
 	def _sync_sub_step_checkbox(self) -> None:
 		if hasattr(self, 'chk_step_sub'):
 			self.chk_step_sub.setChecked(self._needs_subtitle_step())
+		if hasattr(self, 'ai_voice_row'):
+			mode = self.combo_voice_mode.currentData()
+			self.ai_voice_row.setVisible(self._is_ai_voice_mode(mode) or self.chk_add_subtitle.isChecked())
 
 	def _needs_subtitle_step(self) -> bool:
 		return self.chk_add_subtitle.isChecked() or self.combo_cover_mode.currentData() != 'none'
@@ -1912,10 +1984,10 @@ class FaceFusionDesktopApp(QMainWindow):
 		vlay = QVBoxLayout(dlg)
 
 		info_lbl = QLabel(
-			'Bấm "Tự động quét chữ & logo" hoặc kéo chuột trái vẽ thêm vùng che (#1, #2, #3...). '
-			'Click chuột phải vào khung để xóa riêng khung đó.'
+			'Kéo chuột trái vẽ vùng mới • Click vào vùng để chọn (viền cam) rồi bấm "Xóa vùng chọn" / phím Delete • Hoặc bấm nút × đỏ ở góc từng khung.'
 		)
 		info_lbl.setProperty('class', 'Muted')
+		info_lbl.setWordWrap(True)
 		vlay.addWidget(info_lbl)
 
 		canvas = RegionSelectCanvas(pix, self._cover_regions)
@@ -1926,16 +1998,16 @@ class FaceFusionDesktopApp(QMainWindow):
 		vlay.addLayout(canvas_row)
 
 		btn_row = QHBoxLayout()
-		btn_auto_det = QPushButton('Tự động quét chữ & logo')
+		btn_auto_det = QPushButton('Tự động quét chữ && logo')
 		btn_auto_det.setProperty('class', 'SecondaryBtn')
 
 		btn_b18 = QPushButton('+ Dải dưới 18%')
 		btn_b18.setProperty('class', 'SecondaryBtn')
 		btn_b18.clicked.connect(lambda: canvas.add_norm_box((0.04, 0.78, 0.92, 0.18)))
 
-		btn_undo = QPushButton('Xóa vùng cuối')
-		btn_undo.setProperty('class', 'SecondaryBtn')
-		btn_undo.clicked.connect(canvas.remove_last_box)
+		btn_del_sel = QPushButton('Xóa vùng chọn')
+		btn_del_sel.setProperty('class', 'DangerBtn')
+		btn_del_sel.clicked.connect(canvas.remove_selected_box)
 
 		btn_clear = QPushButton('Xóa hết')
 		btn_clear.setProperty('class', 'SecondaryBtn')
@@ -1947,6 +2019,9 @@ class FaceFusionDesktopApp(QMainWindow):
 		btn_cancel.setProperty('class', 'SecondaryBtn')
 
 		canvas.regions_changed.connect(lambda boxes: btn_ok.setText(f'Áp dụng ({len(boxes)} vùng)'))
+		canvas.selection_changed.connect(
+			lambda idx: btn_del_sel.setText(f'Xóa vùng #{idx + 1}' if idx >= 0 else 'Xóa vùng chọn')
+		)
 
 		active_dproc: List[Optional[QProcess]] = [None]
 		dlg_closed = [False]
@@ -1969,7 +2044,7 @@ class FaceFusionDesktopApp(QMainWindow):
 						pass
 					return
 				btn_auto_det.setEnabled(True)
-				btn_auto_det.setText('Tự động quét chữ & logo')
+				btn_auto_det.setText('Tự động quét chữ && logo')
 				if code == 0 and os.path.isfile(j_out):
 					try:
 						raw_list = json.loads(Path(j_out).read_text(encoding='utf-8'))
@@ -2002,7 +2077,7 @@ class FaceFusionDesktopApp(QMainWindow):
 
 		btn_row.addWidget(btn_auto_det)
 		btn_row.addWidget(btn_b18)
-		btn_row.addWidget(btn_undo)
+		btn_row.addWidget(btn_del_sel)
 		btn_row.addWidget(btn_clear)
 		btn_row.addStretch()
 		btn_row.addWidget(btn_cancel)
@@ -2500,7 +2575,7 @@ class FaceFusionDesktopApp(QMainWindow):
 		self.voice_replace_row.setVisible(mode == 'replace_audio')
 		self.vieneu_preset_row.setVisible(mode == 'vieneu_preset')
 		self.vieneu_clone_row.setVisible(mode == 'vieneu_clone')
-		self.ai_voice_row.setVisible(is_ai_voice)
+		self.ai_voice_row.setVisible(is_ai_voice or (hasattr(self, 'chk_add_subtitle') and self.chk_add_subtitle.isChecked()))
 		if hasattr(self, 'chk_step_voice'):
 			self.chk_step_voice.setChecked(mode != 'original')
 		if not is_ai_voice:
@@ -2544,17 +2619,58 @@ class FaceFusionDesktopApp(QMainWindow):
 
 		dlg = QDialog(self)
 		dlg.setWindowTitle('Chép & Chỉnh sửa lời thoại khớp thời gian Video')
-		dlg.resize(620, 400)
+		dlg.resize(680, 450)
 		dlg.setStyleSheet(FLUENT_DARK_QSS)
 		vlay = QVBoxLayout(dlg)
 
 		hint = QLabel(
-			'Bấm "Tự động chép lời từ Video" để AI tách sẵn từng câu kèm mốc giây [bắt_đầu - kết_thúc].\n'
-			'Bạn có thể sửa lại từ ngữ cho chuẩn xác, giữ nguyên mốc [giây] để giọng đọc khớp khẩu hình.'
+			'Chọn ngôn ngữ gốc của video (hoặc để Tự động) và tùy chọn Dịch sang Tiếng Việt / Giữ nguyên.\n'
+			'Bạn có thể sửa lại từ ngữ cho chuẩn xác, giữ nguyên mốc [giây] để giọng đọc & phụ đề khớp khẩu hình.'
 		)
 		hint.setProperty('class', 'Muted')
 		hint.setWordWrap(True)
 		vlay.addWidget(hint)
+
+		lang_row = QHBoxLayout()
+		lang_row.addWidget(QLabel('Ngôn ngữ gốc:'))
+		cb_src_lang = QComboBox()
+		for lbl, code in (
+			('Tự động nhận diện', 'auto'),
+			('Tiếng Việt', 'vi'),
+			('Tiếng Khmer (Campuchia)', 'km'),
+			('Tiếng Trung', 'zh'),
+			('Tiếng Anh', 'en'),
+			('Tiếng Nhật', 'ja'),
+			('Tiếng Hàn', 'ko'),
+			('Tiếng Thái', 'th'),
+			('Tiếng Lào', 'lo'),
+			('Tiếng Pháp', 'fr'),
+		):
+			cb_src_lang.addItem(lbl, code)
+		idx_src = cb_src_lang.findData(self._source_lang)
+		if idx_src >= 0:
+			cb_src_lang.setCurrentIndex(idx_src)
+
+		lang_row.addWidget(cb_src_lang)
+		lang_row.addSpacing(10)
+		lang_row.addWidget(QLabel('Dịch lời:'))
+		cb_trans_to = QComboBox()
+		for lbl, code in (
+			('Không dịch (Giữ nguyên)', 'none'),
+			('Dịch sang Tiếng Việt', 'vi'),
+			('Dịch sang Tiếng Anh', 'en'),
+		):
+			cb_trans_to.addItem(lbl, code)
+		idx_tr = cb_trans_to.findData(self._translate_to)
+		if idx_tr >= 0:
+			cb_trans_to.setCurrentIndex(idx_tr)
+
+		btn_trans_now = QPushButton('Dịch lời hiện tại')
+		btn_trans_now.setProperty('class', 'SecondaryBtn')
+
+		lang_row.addWidget(cb_trans_to)
+		lang_row.addWidget(btn_trans_now)
+		vlay.addLayout(lang_row)
 
 		editor = QPlainTextEdit()
 		editor.setPlaceholderText('Ví dụ:\n[0.00 - 3.82] Có con chim vành khuyên nhỏ\n[4.08 - 5.30] Dáng trông thật ngoan ngoãn quá...')
@@ -2593,6 +2709,7 @@ class FaceFusionDesktopApp(QMainWindow):
 		def _run_transcribe() -> None:
 			self._kill_process_tree(self.transcribe_process)
 			btn_auto.setEnabled(False)
+			btn_trans_now.setEnabled(False)
 			btn_auto.setText('Đang nhận diện lời...')
 			status_lbl.setText('Đang trích xuất âm thanh & nạp mô hình nhận diện...')
 			fd, json_out = tempfile.mkstemp(prefix='df_stt_', suffix='.json')
@@ -2631,6 +2748,7 @@ class FaceFusionDesktopApp(QMainWindow):
 						pass
 					return
 				btn_auto.setEnabled(True)
+				btn_trans_now.setEnabled(True)
 				btn_auto.setText('Tự động chép lời từ Video')
 				if code == 0 and os.path.isfile(json_out):
 					try:
@@ -2642,8 +2760,8 @@ class FaceFusionDesktopApp(QMainWindow):
 						status_lbl.setText(f'Lỗi đọc dữ liệu: {exc}')
 						QMessageBox.warning(dlg, 'Lỗi đọc dữ liệu', str(exc))
 				else:
-					status_lbl.setText('Không tách được lời nói tiếng Việt từ video này.')
-					QMessageBox.warning(dlg, 'Không nhận diện được', 'Không tách được lời nói tiếng Việt từ video này.')
+					status_lbl.setText('Không tách được lời nói từ video này.')
+					QMessageBox.warning(dlg, 'Không nhận diện được', 'Không tách được lời nói từ video này.')
 				try:
 					os.remove(json_out)
 				except OSError:
@@ -2653,13 +2771,96 @@ class FaceFusionDesktopApp(QMainWindow):
 			proc.finished.connect(_done)
 			proc.start(
 				sys.executable,
-				[str(BASE_DIR / 'ai_voice_dubber.py'), '--action', 'transcribe', '--input', self.target_path, '--output', json_out],
+				[
+					str(BASE_DIR / 'ai_voice_dubber.py'),
+					'--action',
+					'transcribe',
+					'--input',
+					self.target_path,
+					'--output',
+					json_out,
+					'--source-lang',
+					str(cb_src_lang.currentData()),
+					'--translate-to',
+					str(cb_trans_to.currentData()),
+				],
 			)
 			self.transcribe_process = proc
+
+		active_tproc: List[Optional[QProcess]] = [None]
+
+		def _run_translate_now() -> None:
+			cur_txt = editor.toPlainText().strip()
+			if not cur_txt:
+				QMessageBox.information(dlg, 'Chưa có lời thoại', 'Vui lòng chép hoặc nhập lời thoại trước khi dịch.')
+				return
+			self._kill_process_tree(active_tproc[0])
+			target_lang = str(cb_trans_to.currentData())
+			if target_lang == 'none':
+				target_lang = 'vi'
+				idx_vi = cb_trans_to.findData('vi')
+				if idx_vi >= 0:
+					cb_trans_to.setCurrentIndex(idx_vi)
+			btn_trans_now.setEnabled(False)
+			btn_auto.setEnabled(False)
+			btn_trans_now.setText('Đang dịch...')
+			status_lbl.setText('Đang dịch lời thoại sang ngôn ngữ đích...')
+			fd1, in_tmp = tempfile.mkstemp(prefix='df_trin_', suffix='.txt')
+			os.close(fd1)
+			fd2, out_tmp = tempfile.mkstemp(prefix='df_trout_', suffix='.txt')
+			os.close(fd2)
+			Path(in_tmp).write_text(cur_txt, encoding='utf-8')
+			tproc = QProcess(dlg)
+			tproc.setWorkingDirectory(str(BASE_DIR))
+			active_tproc[0] = tproc
+
+			def _tdone(code: int, _st) -> None:
+				if dlg_closed[0]:
+					for fp in (in_tmp, out_tmp):
+						try:
+							os.remove(fp)
+						except OSError:
+							pass
+					return
+				btn_trans_now.setEnabled(True)
+				btn_auto.setEnabled(True)
+				btn_trans_now.setText('Dịch lời hiện tại')
+				if code == 0 and os.path.isfile(out_tmp):
+					translated = Path(out_tmp).read_text(encoding='utf-8', errors='replace').strip()
+					if translated:
+						editor.setPlainText(translated)
+						status_lbl.setText('Đã dịch xong lời thoại.')
+				else:
+					status_lbl.setText('Không thể dịch lời thoại hiện tại.')
+					QMessageBox.warning(dlg, 'Lỗi dịch', 'Không thể dịch lời thoại hiện tại. Hãy kiểm tra kết nối mạng.')
+				for fp in (in_tmp, out_tmp):
+					try:
+						os.remove(fp)
+					except OSError:
+						pass
+
+			tproc.finished.connect(_tdone)
+			tproc.start(
+				sys.executable,
+				[
+					str(BASE_DIR / 'ai_voice_dubber.py'),
+					'--action',
+					'translate-script',
+					'--script-file',
+					in_tmp,
+					'--output',
+					out_tmp,
+					'--source-lang',
+					str(cb_src_lang.currentData()),
+					'--translate-to',
+					target_lang,
+				],
+			)
 
 		def _on_script_dlg_closed(_res: int) -> None:
 			dlg_closed[0] = True
 			self._kill_process_tree(self.transcribe_process)
+			self._kill_process_tree(active_tproc[0])
 			if cur_json_out[0] and os.path.isfile(cur_json_out[0]):
 				try:
 					os.remove(cur_json_out[0])
@@ -2668,9 +2869,12 @@ class FaceFusionDesktopApp(QMainWindow):
 
 		dlg.finished.connect(_on_script_dlg_closed)
 		btn_auto.clicked.connect(_run_transcribe)
+		btn_trans_now.clicked.connect(_run_translate_now)
 		btn_cancel.clicked.connect(dlg.reject)
 
 		def _save() -> None:
+			self._source_lang = str(cb_src_lang.currentData())
+			self._translate_to = str(cb_trans_to.currentData())
 			txt = editor.toPlainText().strip()
 			self._custom_ai_script = txt
 			if txt:
@@ -2836,6 +3040,10 @@ class FaceFusionDesktopApp(QMainWindow):
 				str(self.slider_pitch.value()),
 				'--duration',
 				'9',
+				'--source-lang',
+				self._source_lang,
+				'--translate-to',
+				self._translate_to,
 			]
 			if mode == 'vieneu_preset':
 				dub_args.extend(['--vieneu-voice', str(self.combo_vieneu_voice.currentData())])
@@ -2925,6 +3133,10 @@ class FaceFusionDesktopApp(QMainWindow):
 				transcript_path,
 				'--save-voice-wav',
 				voice_wav_path,
+				'--source-lang',
+				self._source_lang,
+				'--translate-to',
+				self._translate_to,
 			]
 			if mode == 'vieneu_preset':
 				cmd_args.extend(['--vieneu-voice', str(self.combo_vieneu_voice.currentData())])
@@ -3032,6 +3244,10 @@ class FaceFusionDesktopApp(QMainWindow):
 			transcript_path,
 			'--save-srt',
 			srt_path,
+			'--source-lang',
+			self._source_lang,
+			'--translate-to',
+			self._translate_to,
 		]
 		if self.chk_add_subtitle.isChecked():
 			cmd_args.append('--add-subtitle')

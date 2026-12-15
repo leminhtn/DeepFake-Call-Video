@@ -100,7 +100,15 @@ def fmt_ass_time(seconds: float) -> str:
 
 
 def wrap_subtitle_text(text: str, max_chars_per_line: int) -> str:
-	words = re.sub(r'\s+', ' ', text).strip().split(' ')
+	clean = re.sub(r'\s+', ' ', text).strip()
+	if not clean:
+		return ''
+	# Handle CJK languages without spaces
+	if ' ' not in clean and len(clean) > max_chars_per_line:
+		cjk_limit = max(12, int(max_chars_per_line * 0.65))
+		lines = [clean[i:i + cjk_limit] for i in range(0, len(clean), cjk_limit)]
+		return '\\N'.join(lines)
+	words = clean.split(' ')
 	lines: List[str] = []
 	cur = ''
 	for w in words:
@@ -113,7 +121,6 @@ def wrap_subtitle_text(text: str, max_chars_per_line: int) -> str:
 			cur = w
 	if cur:
 		lines.append(cur)
-	# Keep at most 2-3 balanced lines
 	return '\\N'.join(lines)
 
 
@@ -265,6 +272,8 @@ def process_subtitles_and_cover(
 	script_file: Optional[str] = None,
 	save_transcript: Optional[str] = None,
 	save_srt: Optional[str] = None,
+	source_lang: str = 'auto',
+	translate_to: str = 'none',
 ) -> int:
 	if not add_subtitle and (cover_mode == 'none' or not cover_boxes):
 		return 0
@@ -289,8 +298,13 @@ def process_subtitles_and_cover(
 		if custom_text:
 			phrases = dubber.parse_custom_script(custom_text, total_dur, fallback_media=input_video)
 		else:
-			print('Đang nhận diện lời nói tiếng Việt để tạo phụ đề khớp tiếng...', flush=True)
-			phrases = dubber.transcribe_phrases(input_video, progress_range=(0, 45))
+			print('Đang nhận diện lời nói để tạo phụ đề khớp tiếng...', flush=True)
+			phrases = dubber.transcribe_phrases(
+				input_video,
+				source_lang=source_lang,
+				translate_to=translate_to,
+				progress_range=(0, 45),
+			)
 			encode_p_start = 45
 			if phrases and save_transcript:
 				try:
@@ -581,6 +595,8 @@ def main() -> int:
 	parser.add_argument('--script-file', default='')
 	parser.add_argument('--save-transcript', default='')
 	parser.add_argument('--save-srt', default='')
+	parser.add_argument('--source-lang', default='auto')
+	parser.add_argument('--translate-to', default='none')
 	args = parser.parse_args()
 
 	if args.action == 'detect-regions':
@@ -614,6 +630,8 @@ def main() -> int:
 		script_file=args.script_file or None,
 		save_transcript=args.save_transcript or None,
 		save_srt=args.save_srt or None,
+		source_lang=args.source_lang,
+		translate_to=args.translate_to,
 	)
 
 
