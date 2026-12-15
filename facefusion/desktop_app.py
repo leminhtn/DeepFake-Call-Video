@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import time
+import wave
 import winsound
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -58,7 +59,7 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 from PySide6.QtCore import QPoint, QProcess, QRect, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont, QIcon, QImage, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont, QIcon, QImage, QPainter, QPen, QPixmap, QValidator
 from PySide6.QtWidgets import (
 	QApplication,
 	QCheckBox,
@@ -76,6 +77,7 @@ from PySide6.QtWidgets import (
 	QPushButton,
 	QScrollArea,
 	QSlider,
+	QSpinBox,
 	QStackedWidget,
 	QVBoxLayout,
 	QWidget,
@@ -192,13 +194,51 @@ QPushButton.SecondaryBtn:hover {
 	border-color: #00D4FF;
 	color: #FFFFFF;
 }
-QLineEdit, QComboBox {
+QLineEdit, QComboBox, QSpinBox {
 	background-color: #0B0F18;
 	color: #F8FAFC;
 	border: 1px solid #26354D;
 	border-radius: 8px;
 	padding: 6px 10px;
 	min-height: 20px;
+}
+QSpinBox:disabled {
+	background-color: #090C13;
+	color: #64748B;
+	border-color: #1E293B;
+}
+QSpinBox::up-button, QSpinBox::down-button {
+	width: 20px;
+	background-color: #151E2E;
+	border-left: 1px solid #26354D;
+}
+QSpinBox::up-button {
+	subcontrol-origin: border;
+	subcontrol-position: top right;
+	border-top-right-radius: 7px;
+}
+QSpinBox::down-button {
+	subcontrol-origin: border;
+	subcontrol-position: bottom right;
+	border-bottom-right-radius: 7px;
+	border-top: 1px solid #26354D;
+}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover {
+	background-color: #223047;
+}
+QSpinBox::up-arrow {
+	width: 0px;
+	height: 0px;
+	border-left: 4px solid transparent;
+	border-right: 4px solid transparent;
+	border-bottom: 5px solid #00D4FF;
+}
+QSpinBox::down-arrow {
+	width: 0px;
+	height: 0px;
+	border-left: 4px solid transparent;
+	border-right: 4px solid transparent;
+	border-top: 5px solid #00D4FF;
 }
 QScrollArea {
 	background-color: transparent;
@@ -236,7 +276,7 @@ QScrollBar::handle:horizontal:hover {
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
 	width: 0px;
 }
-QLineEdit:focus, QComboBox:focus {
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus {
 	border-color: #00D4FF;
 }
 QComboBox {
@@ -582,6 +622,49 @@ class RegionSelectCanvas(QLabel):
 				painter.setPen(QPen(QColor(163, 230, 53), 2, Qt.PenStyle.DashLine))
 				painter.drawRect(cur_r)
 		painter.end()
+
+
+class SignedPercentSpinBox(QSpinBox):
+	"""SpinBox allowing direct numeric typing like +10%, -5%, 50%, 0% without prefix typing friction."""
+
+	def __init__(self, parent: Optional[QWidget] = None) -> None:
+		super().__init__(parent)
+		self.setRange(-50, 100)
+		self.setSingleStep(5)
+		self.setValue(0)
+		self.setSuffix('%')
+		self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+		self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+	def textFromValue(self, value: int) -> str:
+		return f'+{value}' if value > 0 else str(value)
+
+	def valueFromText(self, text: str) -> int:
+		s = text.replace('%', '').strip()
+		if not s or s in ('+', '-'):
+			return 0
+		try:
+			return max(self.minimum(), min(self.maximum(), int(s)))
+		except ValueError:
+			return 0
+
+	def validate(self, text: str, pos: int):
+		s = text.replace('%', '').strip()
+		if s in ('', '+', '-'):
+			return (QValidator.State.Intermediate, text, pos)
+		if re.fullmatch(r'[+-]?\d+', s):
+			val = int(s)
+			if self.minimum() <= val <= self.maximum():
+				return (QValidator.State.Acceptable, text, pos)
+			if -100 < val < 200:
+				return (QValidator.State.Intermediate, text, pos)
+		return (QValidator.State.Invalid, text, pos)
+
+	def wheelEvent(self, event) -> None:
+		if self.hasFocus():
+			super().wheelEvent(event)
+		else:
+			event.ignore()
 
 
 class DropMediaLabel(QLabel):
@@ -1201,15 +1284,14 @@ class FaceFusionDesktopApp(QMainWindow):
 		self.combo_voice_mode.addItem('Thay bằng file âm thanh khác', 'replace_audio')
 		self.combo_voice_mode.currentIndexChanged.connect(self._on_voice_mode_changed)
 
-		lbl_pitch = QLabel('Cao độ:')
-		self.slider_pitch = QSlider(Qt.Orientation.Horizontal)
-		self.slider_pitch.setRange(-12, 12)
-		self.slider_pitch.setValue(0)
-		self.slider_pitch.setFixedWidth(130)
-		self.slider_pitch.setEnabled(False)
-		self.slider_pitch.valueChanged.connect(self._on_pitch_slider_changed)
-		self.lbl_pitch_val = QLabel('0 st')
-		self.lbl_pitch_val.setFixedWidth(44)
+		lbl_speed = QLabel('Tốc độ:')
+		self.spin_speed = SignedPercentSpinBox()
+		self.spin_speed.setFixedWidth(96)
+		self.spin_speed.setEnabled(False)
+		self.spin_speed.setToolTip(
+			'Nhập số % nhanh/chậm tùy ý (từ -50% đến +100%).\n'
+			'Ví dụ: +10% đọc nhanh hơn 10%, -5% đọc chậm hơn 5%, +50% nhanh hơn 50%, 0% mặc định.'
+		)
 
 		self.btn_preview_voice = QPushButton('Nghe thử')
 		self.btn_preview_voice.setProperty('class', 'SecondaryBtn')
@@ -1218,9 +1300,8 @@ class FaceFusionDesktopApp(QMainWindow):
 
 		row3.addWidget(self.combo_voice_mode, 1)
 		row3.addSpacing(10)
-		row3.addWidget(lbl_pitch)
-		row3.addWidget(self.slider_pitch)
-		row3.addWidget(self.lbl_pitch_val)
+		row3.addWidget(lbl_speed)
+		row3.addWidget(self.spin_speed)
 		row3.addSpacing(6)
 		row3.addWidget(self.btn_preview_voice)
 		opt_lay.addLayout(row3)
@@ -2579,14 +2660,10 @@ class FaceFusionDesktopApp(QMainWindow):
 		if hasattr(self, 'chk_step_voice'):
 			self.chk_step_voice.setChecked(mode != 'original')
 		if not is_ai_voice:
-			self.slider_pitch.blockSignals(True)
-			self.slider_pitch.setValue(0)
-			self.slider_pitch.blockSignals(False)
-			self.lbl_pitch_val.setText('0 st')
-		self.slider_pitch.setEnabled(is_ai_voice)
-
-	def _on_pitch_slider_changed(self, value: int) -> None:
-		self.lbl_pitch_val.setText(f'{value:+d} st' if value != 0 else '0 st')
+			self.spin_speed.blockSignals(True)
+			self.spin_speed.setValue(0)
+			self.spin_speed.blockSignals(False)
+		self.spin_speed.setEnabled(is_ai_voice)
 
 	def _reset_ai_script(self) -> None:
 		self._custom_ai_script = ''
@@ -2944,22 +3021,6 @@ class FaceFusionDesktopApp(QMainWindow):
 		except Exception:
 			return True
 
-	def _build_voice_filter(self, mode: str, semitones: int) -> Optional[str]:
-		pitch_ratio = 2.0 ** (semitones / 12.0)
-		if mode == 'male_to_female':
-			return f'rubberband=pitch={pitch_ratio:.4f},highpass=f=120,equalizer=f=3000:t=q:w=1.2:g=3'
-		if mode == 'female_to_male':
-			return f'rubberband=pitch={pitch_ratio:.4f},equalizer=f=180:t=q:w=1.0:g=4,equalizer=f=4500:t=q:w=1.2:g=-3'
-		if mode == 'deep':
-			return f'rubberband=pitch={pitch_ratio:.4f},equalizer=f=140:t=q:w=1.0:g=5'
-		if mode == 'high':
-			return f'rubberband=pitch={pitch_ratio:.4f},highpass=f=150'
-		if mode == 'anonymous':
-			return f'rubberband=pitch={pitch_ratio:.4f},chorus=0.5:0.9:50|60:0.4|0.32:0.25|0.4:2|2.3,highpass=f=100,lowpass=f=3400'
-		if semitones == 0:
-			return None
-		return f'rubberband=pitch={pitch_ratio:.4f}'
-
 	def _stop_voice_preview(self) -> None:
 		self._voice_preview_timer.stop()
 		try:
@@ -3036,8 +3097,8 @@ class FaceFusionDesktopApp(QMainWindow):
 				wav_path,
 				'--voice',
 				mode,
-				'--pitch',
-				str(self.slider_pitch.value()),
+				'--speed',
+				str(self.spin_speed.value()),
 				'--duration',
 				'9',
 				'--source-lang',
@@ -3056,10 +3117,6 @@ class FaceFusionDesktopApp(QMainWindow):
 			return
 
 		args: List[str] = ['-y', '-t', '8', '-i', input_media, '-vn']
-		if mode not in ('original', 'replace_audio'):
-			af = self._build_voice_filter(mode, self.slider_pitch.value())
-			if af:
-				args.extend(['-af', af])
 		args.extend(['-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', wav_path])
 		self.voice_preview_process.start(ffmpeg_bin, args)
 
@@ -3070,7 +3127,13 @@ class FaceFusionDesktopApp(QMainWindow):
 			self.btn_preview_voice.setText('Dừng nghe')
 			try:
 				winsound.PlaySound(self._voice_preview_wav, winsound.SND_FILENAME | winsound.SND_ASYNC)
-				self._voice_preview_timer.start(9300)
+				preview_ms = 9500
+				try:
+					with wave.open(self._voice_preview_wav, 'rb') as wf:
+						preview_ms = max(2000, int((wf.getnframes() / max(1, wf.getframerate())) * 1000) + 400)
+				except Exception:
+					pass
+				self._voice_preview_timer.start(preview_ms)
 			except Exception as exc:
 				self._stop_voice_preview()
 				QMessageBox.warning(self, 'Lỗi phát âm thanh', f'Không thể phát đoạn nghe thử: {exc}')
@@ -3116,6 +3179,7 @@ class FaceFusionDesktopApp(QMainWindow):
 				self.log_box.appendPlainText('Video đích không có kênh âm thanh gốc để nhận diện lời nói.')
 				self._cleanup_temp_audio()
 				return False
+			speed_val = self.spin_speed.value()
 			run_prog = sys.executable
 			cmd_args = [
 				str(BASE_DIR / 'ai_voice_dubber.py'),
@@ -3127,8 +3191,8 @@ class FaceFusionDesktopApp(QMainWindow):
 				temp_out,
 				'--voice',
 				mode,
-				'--pitch',
-				str(self.slider_pitch.value()),
+				'--speed',
+				str(speed_val),
 				'--save-transcript',
 				transcript_path,
 				'--save-voice-wav',
@@ -3161,7 +3225,10 @@ class FaceFusionDesktopApp(QMainWindow):
 		self.lbl_progress_stage.setText('Giai đoạn 2-4: Đang tách lời, tạo giọng & ghép video...')
 		self.lbl_progress_pct.setText('...')
 		self._set_media_buttons_running(True)
-		self.log_box.appendPlainText(f'Đang áp dụng giọng nói: {self.combo_voice_mode.currentText()}...')
+		speed_note = ''
+		if self._is_ai_voice_mode(mode) and self.spin_speed.value() != 0:
+			speed_note = f' (Tốc độ: {self.spin_speed.value():+d}%)'
+		self.log_box.appendPlainText(f'Đang áp dụng giọng nói: {self.combo_voice_mode.currentText()}{speed_note}...')
 
 		self.audio_process = QProcess(self)
 		self.audio_process.setWorkingDirectory(str(BASE_DIR))

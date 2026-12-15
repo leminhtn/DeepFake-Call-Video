@@ -861,7 +861,7 @@ def write_wav_float_to_int16(wav_path: str, samples: np.ndarray) -> None:
 
 
 def warp_segment_with_rubberband(samples: np.ndarray, tempo: float, semitones: int, tmp_dir: Path, idx: int) -> np.ndarray:
-	need_tempo = abs(tempo - 1.0) > 0.03
+	need_tempo = abs(tempo - 1.0) > 0.015
 	need_pitch = semitones != 0
 	if not need_tempo and not need_pitch:
 		return samples
@@ -895,6 +895,7 @@ def build_synced_voice_wav(
 	voice_key: str,
 	output_wav: str,
 	semitones: int = 0,
+	speed_pct: int = 0,
 	max_duration: Optional[float] = None,
 	script_file: Optional[str] = None,
 	save_transcript: Optional[str] = None,
@@ -950,11 +951,16 @@ def build_synced_voice_wav(
 			progress_range=tts_range,
 		)
 
-		master_len = int(total_dur * SAMPLE_RATE) + int(0.5 * SAMPLE_RATE)
+		extra_tail = int(4.0 * SAMPLE_RATE) if (max_duration and speed_pct < 0) else int(0.5 * SAMPLE_RATE)
+		master_len = int(total_dur * SAMPLE_RATE) + extra_tail
 		master = np.zeros(master_len, dtype=np.float32)
 		mix_start = tts_range[1]
 		mix_end = 95
 		total_p = max(1, len(phrases))
+		speed_factor = max(0.50, min(2.00, 1.0 + (speed_pct / 100.0)))
+		if speed_pct != 0:
+			print(f'Áp dụng tốc độ đọc tùy chỉnh: {speed_pct:+d}% (hệ số x{speed_factor:.2f})...', flush=True)
+		last_written_sample = 0
 
 		for i, ((start_t, end_t, text), seg_path) in enumerate(zip(phrases, seg_paths)):
 			if seg_path is None:
@@ -965,14 +971,23 @@ def build_synced_voice_wav(
 
 			tts_dur = seg_pcm.size / SAMPLE_RATE
 			slot_dur = max(end_t - start_t, 0.35)
-			next_start = phrases[i + 1][0] if (i + 1 < len(phrases)) else total_dur
+			next_start = phrases[i + 1][0] if (i + 1 < len(phrases)) else (
+				(total_dur + 3.5) if (max_duration and speed_pct < 0) else total_dur
+			)
 			max_available = max(next_start - start_t - 0.04, 0.35)
 
 			desired_dur = min(max(slot_dur, tts_dur * 0.80), max_available)
-			tempo = tts_dur / max(desired_dur, 0.25)
+			base_tempo = tts_dur / max(desired_dur, 0.25)
 			if tts_dur > max_available:
-				tempo = max(tempo, tts_dur / max_available)
-			tempo = float(np.clip(tempo, 0.82, 1.80))
+				base_tempo = max(base_tempo, tts_dur / max_available)
+			base_tempo = float(np.clip(base_tempo, 0.82, 1.80))
+
+			tempo = base_tempo * speed_factor
+			if speed_pct < 0:
+				# Prevent slowed-down speech from colliding into the next sentence and getting cut mid-word
+				min_fit_tempo = tts_dur / max(max_available, 0.35)
+				tempo = max(tempo, min_fit_tempo)
+			tempo = float(np.clip(tempo, 0.45, 2.80))
 
 			warped = warp_segment_with_rubberband(seg_pcm, tempo=tempo, semitones=semitones, tmp_dir=tmp_dir, idx=i)
 			start_sample = max(0, int(start_t * SAMPLE_RATE))
@@ -990,13 +1005,17 @@ def build_synced_voice_wav(
 			end_sample = start_sample + warped.size
 			if end_sample <= master.size and warped.size > 0:
 				master[start_sample:end_sample] += warped
+				last_written_sample = max(last_written_sample, end_sample)
 			pct = mix_start + int((mix_end - mix_start) * ((i + 1) / total_p))
 			emit_progress(pct, f'Đang căn nhịp giọng ({i + 1}/{len(phrases)} câu)...')
 			if i < 5 or (i + 1) % 10 == 0 or i + 1 == len(phrases):
-				print(f'  + [{start_t:.2f}s - {end_t:.2f}s] {text}', flush=True)
+				print(f'  + [{start_t:.2f}s - {end_t:.2f}s] (x{tempo:.2f}) {text}', flush=True)
 
 		exact_len = int(total_dur * SAMPLE_RATE)
-		master = master[:exact_len]
+		if max_duration and speed_pct < 0 and last_written_sample > exact_len:
+			master = master[: min(master.size, last_written_sample + int(0.1 * SAMPLE_RATE))]
+		else:
+			master = master[:exact_len]
 		peak = float(np.max(np.abs(master))) if master.size else 0.0
 		if peak > 0.96:
 			master *= 0.94 / peak
@@ -1014,6 +1033,7 @@ def main() -> int:
 	parser.add_argument('--output', default='')
 	parser.add_argument('--voice', default='ai_vi_hoaimy')
 	parser.add_argument('--pitch', type=int, default=0)
+	parser.add_argument('--speed', type=int, default=0)
 	parser.add_argument('--duration', type=float, default=0.0)
 	parser.add_argument('--script-file', default='')
 	parser.add_argument('--save-transcript', default='')
@@ -1074,6 +1094,7 @@ def main() -> int:
 			voice_key=args.voice,
 			output_wav=args.output,
 			semitones=args.pitch,
+			speed_pct=args.speed,
 			max_duration=dur,
 			script_file=args.script_file or None,
 			save_transcript=None,
@@ -1091,6 +1112,7 @@ def main() -> int:
 				voice_key=args.voice,
 				output_wav=wav_path,
 				semitones=args.pitch,
+				speed_pct=args.speed,
 				max_duration=None,
 				script_file=args.script_file or None,
 				save_transcript=args.save_transcript or None,
